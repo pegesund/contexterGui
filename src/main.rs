@@ -5228,6 +5228,8 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
                 ui.dictation_disabled().to_string()
             } else if detail.starts_with(stt::cloud::SERVICE_UNAVAILABLE) {
                 ui.speech_service_unavailable().to_string()
+            } else if detail.starts_with(stt::TOO_SLOW) {
+                ui.speech_too_slow().to_string()
             } else {
                 ui.microphone_error(detail)
             });
@@ -15160,6 +15162,15 @@ impl UiCopy {
     }
     fn speech_not_ready(self) -> &'static str {
         if self.en() { "Speech recognition is not ready yet. Check Settings for details." } else if self.nn() { "Talegjenkjenning er ikkje klar enno. Sjå Innstillingar for detaljar." } else { "Talegjenkjenning er ikke klar ennå. Se Innstillinger for detaljer." }
+    }
+    fn speech_too_slow(self) -> &'static str {
+        if self.en() {
+            "Speech recognition is too slow on this computer. Try shorter sentences."
+        } else if self.nn() {
+            "Talegjenkjenninga er for treg på denne maskina. Prøv kortare setningar."
+        } else {
+            "Talegjenkjenningen er for treg på denne maskinen. Prøv kortere setninger."
+        }
     }
     fn speech_service_unavailable(self) -> &'static str {
         if self.en() {
