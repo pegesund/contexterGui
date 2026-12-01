@@ -4811,6 +4811,10 @@ impl ContextApp {
                     self.ui_language.ui_no_speech_recognized(),
                 )
             };
+            // When the cloud fails (no network, revoked key) the final pass
+            // falls back to the local streaming model loaded below.
+            let fallback: stt::LocalFallback = std::sync::Arc::new(std::sync::OnceLock::new());
+            let cloud = cloud.with_local_fallback(fallback.clone());
             let _ = tx.send(WhisperLoadItem::Final(Ok(Box::new(cloud) as Box<dyn stt::SttEngine>)));
             let lang1 = self.language.clone();
             let ui_lang1 = self.ui_language.clone();
@@ -4818,10 +4822,14 @@ impl ContextApp {
                 .to_string_lossy()
                 .to_string();
             std::thread::spawn(move || {
-                let _ = tx.send(WhisperLoadItem::Streaming(
-                    stt::WhisperEngine::load(&dll_dir, &streaming_path, &*lang1, &*ui_lang1)
-                        .map(|mut e| { e.set_threads(stt::whisper_threads(6)); Box::new(e) as Box<dyn stt::SttEngine> })
-                ));
+                let loaded = stt::WhisperEngine::load(&dll_dir, &streaming_path, &*lang1, &*ui_lang1)
+                    .map(|mut e| {
+                        e.set_threads(stt::whisper_threads(6));
+                        let shared: std::sync::Arc<dyn stt::SttEngine> = std::sync::Arc::new(e);
+                        let _ = fallback.set(shared.clone());
+                        Box::new(stt::SharedEngine(shared)) as Box<dyn stt::SttEngine>
+                    });
+                let _ = tx.send(WhisperLoadItem::Streaming(loaded));
             });
         } else {
             let tx2 = tx.clone();

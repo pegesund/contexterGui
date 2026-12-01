@@ -130,7 +130,17 @@ mod windows_impl;
 pub use windows_impl::WhisperEngine;
 
 pub(crate) mod cloud;
-pub use cloud::CloudSttEngine;
+pub use cloud::{CloudSttEngine, LocalFallback};
+
+/// An engine shared between two users (the streaming lane and the cloud
+/// engine's local fallback).
+pub struct SharedEngine(pub std::sync::Arc<dyn SttEngine>);
+
+impl SttEngine for SharedEngine {
+    fn transcribe(&self, audio: &[f32]) -> String {
+        self.0.transcribe(audio)
+    }
+}
 
 #[cfg(target_os = "macos")]
 mod macos_impl;
