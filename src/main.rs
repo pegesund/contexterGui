@@ -257,7 +257,7 @@ struct CachedSentenceVerdict {
 const SENTENCE_CACHE_CAP: usize = 20_000;
 // v7 invalidates persisted verdicts produced before the current Nynorsk
 // ranking behavior. Cached suggestions are replayed ahead of live scoring.
-const SENTENCE_CACHE_SCHEMA: &str = "lang-key-v7-fresh-spelling-ranking";
+const SENTENCE_CACHE_SCHEMA: &str = "lang-key-v8-diacritic-variants";
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct SentenceCache {
@@ -5183,20 +5183,29 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
         if Self::is_code_like_spelling_token(&lower) {
             return Vec::new();
         }
-        if self.is_cross_language_spelling_token(&lower, sentence_ctx) {
-            return Vec::new();
-        }
         let analyzer = match &self.analyzer {
             Some(analyzer) => analyzer,
             None => return Vec::new(),
         };
+        let diacritic = self
+            .wordfreq
+            .as_deref()
+            .map(|wf| diacritic_variants_by_frequency(analyzer, self.language.code(), &lower, wf))
+            .unwrap_or_default();
+        if self.is_cross_language_spelling_token(&lower, sentence_ctx) {
+            // "gar", "sa", "dor" are also English words, but in a Norwegian
+            // sentence they are far more likely "går", "så", "dør". Keep the
+            // æ/ø/å candidates unless the sentence itself looks foreign.
+            if diacritic.is_empty() || self.sentence_foreign_context_score(sentence_ctx, &lower) >= 2 {
+                return Vec::new();
+            }
+            return diacritic;
+        }
         let mut variants =
             known_word_spelling_variants_for_analyzer(analyzer, self.language.code(), &lower);
-        if let Some(wf) = self.wordfreq.as_deref() {
-            variants.extend(diacritic_variants_by_frequency(analyzer, self.language.code(), &lower, wf));
-            variants.sort();
-            variants.dedup();
-        }
+        variants.extend(diacritic);
+        variants.sort();
+        variants.dedup();
         variants
     }
 
