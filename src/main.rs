@@ -1262,6 +1262,48 @@ fn known_word_spelling_variants_for_analyzer(
     variants
 }
 
+/// A valid word may still be a typo for a word with æ/ø/å typed without
+/// the special letter ("boker" for "bøker", "gar" for "går"). Offer the
+/// single-letter swap only when the variant is far more common, so pairs
+/// where both words are normal ("for"/"før") are left alone; BERT then
+/// decides in context.
+const DIACRITIC_VARIANT_MIN_RATIO: u64 = 20;
+
+fn diacritic_variants_by_frequency(
+    analyzer: &mtag::Analyzer,
+    lang: &str,
+    lower: &str,
+    wordfreq: &HashMap<String, u64>,
+) -> Vec<String> {
+    if !matches!(lang, "nb" | "nn" | "no") || !analyzer.has_word(lower) {
+        return Vec::new();
+    }
+    let typed_freq = wordfreq.get(lower).copied().unwrap_or(0);
+    let chars: Vec<char> = lower.chars().collect();
+    let mut out = Vec::new();
+    for (i, c) in chars.iter().enumerate() {
+        let swaps: &[char] = match c {
+            'a' => &['å', 'æ'],
+            'o' => &['ø'],
+            'e' => &['æ'],
+            _ => continue,
+        };
+        for swap in swaps {
+            let mut v = chars.clone();
+            v[i] = *swap;
+            let variant: String = v.into_iter().collect();
+            let freq = wordfreq.get(&variant).copied().unwrap_or(0);
+            if freq > 0
+                && freq >= typed_freq.saturating_mul(DIACRITIC_VARIANT_MIN_RATIO).max(1)
+                && analyzer.has_word(&variant)
+            {
+                out.push(variant);
+            }
+        }
+    }
+    out
+}
+
 fn reading_pos_set(analyzer: &mtag::Analyzer, word: &str) -> std::collections::HashSet<String> {
     let mut pos = std::collections::HashSet::new();
     if let Some(readings) = analyzer.dict_lookup(word) {
@@ -1490,6 +1532,29 @@ mod cross_language_barrier_tests {
 
         let katen = known_word_spelling_variants_for_analyzer(&analyzer, "nb", "katen");
         assert!(katen.iter().any(|candidate| candidate == "katten"), "got {katen:?}");
+    }
+
+    #[test]
+    fn diacritic_variants_need_a_much_more_common_word() {
+        let wf_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../rustSpell/mtag-rs/data/wordfreq_bm.tsv");
+        let alt = dirs::data_dir().unwrap_or_default().join("Spell/data/lang/nb/wordfreq_bm.tsv");
+        let path = if wf_path.exists() { wf_path } else { alt };
+        if !path.exists() {
+            eprintln!("skip: no wordfreq_bm.tsv");
+            return;
+        }
+        let wf = nostos_cognio::wordfreq::load_wordfreq(&path, 10);
+        let analyzer = bokmal_analyzer();
+        let v = |w: &str| super::diacritic_variants_by_frequency(&analyzer, "nb", w, &wf);
+        for w in ["boker", "gar", "sa", "gra", "for", "na", "mote", "lope", "ar", "far", "han", "har", "kan", "var", "fra", "las", "tar", "dor", "hore", "kopt"] {
+            println!("DIAC {w:6} -> {:?}", v(w));
+        }
+        assert!(v("boker").contains(&"bøker".to_string()));
+        assert!(v("gar").contains(&"går".to_string()));
+        assert!(v("for").is_empty(), "for: {:?}", v("for"));
+        assert!(v("har").is_empty() && v("kan").is_empty() && v("var").is_empty());
+        assert!(super::diacritic_variants_by_frequency(&analyzer, "en", "gar", &wf).is_empty());
     }
 
     #[test]
@@ -5125,7 +5190,14 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
             Some(analyzer) => analyzer,
             None => return Vec::new(),
         };
-        known_word_spelling_variants_for_analyzer(analyzer, self.language.code(), &lower)
+        let mut variants =
+            known_word_spelling_variants_for_analyzer(analyzer, self.language.code(), &lower);
+        if let Some(wf) = self.wordfreq.as_deref() {
+            variants.extend(diacritic_variants_by_frequency(analyzer, self.language.code(), &lower, wf));
+            variants.sort();
+            variants.dedup();
+        }
+        variants
     }
 
     fn accept_mic_transcript(&mut self, text: String) {
