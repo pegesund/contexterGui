@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 
+/// Marker for "recorded, but too slow to transcribe in time"; the UI shows
+/// it translated.
+pub const TOO_SLOW: &str = "talegjenkjenningen ble for treg";
+
 static MIC_RECORDING: AtomicBool = AtomicBool::new(false);
 
 /// Set once the medium lane measures itself slower than ~1.2x realtime on
@@ -130,7 +134,17 @@ mod windows_impl;
 pub use windows_impl::WhisperEngine;
 
 pub(crate) mod cloud;
-pub use cloud::CloudSttEngine;
+pub use cloud::{CloudSttEngine, LocalFallback};
+
+/// An engine shared between two users (the streaming lane and the cloud
+/// engine's local fallback).
+pub struct SharedEngine(pub std::sync::Arc<dyn SttEngine>);
+
+impl SttEngine for SharedEngine {
+    fn transcribe(&self, audio: &[f32]) -> String {
+        self.0.transcribe(audio)
+    }
+}
 
 #[cfg(target_os = "macos")]
 mod macos_impl;
@@ -515,7 +529,15 @@ pub fn start_recording(
                 // stale: one pass over the whole recording instead.
                 full_streaming_pass(&audio_buf, sample_rate, &streaming_engine, &no_audio_msg)
             } else if last_partial_text.trim().is_empty() {
-                no_audio_msg
+                // Sound WAS recorded, the machine just could not transcribe
+                // it in time: say so instead of "no sound captured".
+                let recorded_secs = audio_buf.lock().map(|b| b.len()).unwrap_or(0) as f64
+                    / sample_rate.max(1) as f64;
+                if recorded_secs >= 0.5 {
+                    format!("Feil: {}", TOO_SLOW)
+                } else {
+                    no_audio_msg
+                }
             } else {
                 last_partial_text
             };

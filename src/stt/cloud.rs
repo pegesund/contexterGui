@@ -19,11 +19,19 @@ enum Backend {
     GoogleDirect { api_key: String },
 }
 
+/// Local engine to use when the cloud request fails. Filled in once the
+/// local streaming model has loaded (it loads in parallel with the cloud).
+pub type LocalFallback = std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn SttEngine>>>;
+
 pub struct CloudSttEngine {
     backend: Backend,
     lang: String,
     no_speech_msg: String,
     agent: ureq::Agent,
+    fallback: Option<LocalFallback>,
+    /// Set after the provider rejects our credentials (401/403): retrying
+    /// is pointless for this session, go straight to the local model.
+    cloud_rejected: std::sync::atomic::AtomicBool,
 }
 
 impl CloudSttEngine {
@@ -38,6 +46,8 @@ impl CloudSttEngine {
             agent: ureq::AgentBuilder::new()
                 .timeout(std::time::Duration::from_secs(30))
                 .build(),
+            fallback: None,
+            cloud_rejected: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -50,7 +60,22 @@ impl CloudSttEngine {
             agent: ureq::AgentBuilder::new()
                 .timeout(std::time::Duration::from_secs(30))
                 .build(),
+            fallback: None,
+            cloud_rejected: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub fn with_local_fallback(mut self, fallback: LocalFallback) -> Self {
+        self.fallback = Some(fallback);
+        self
+    }
+
+    fn local_fallback(&self, audio: &[f32]) -> Option<String> {
+        let engine = self.fallback.as_ref()?.get()?;
+        let start = std::time::Instant::now();
+        let text = engine.transcribe(audio);
+        mic_log(&format!("CloudSTT: used local speech instead ({:.1}s)", start.elapsed().as_secs_f64()));
+        Some(text)
     }
 
     /// Whisper-style 2-letter codes → BCP-47 as Google wants them.
@@ -173,6 +198,12 @@ impl SttEngine for CloudSttEngine {
         let audio_secs = audio.len() as f64 / 16000.0;
         let start = std::time::Instant::now();
 
+        use std::sync::atomic::Ordering;
+        if self.cloud_rejected.load(Ordering::Relaxed) {
+            if let Some(text) = self.local_fallback(audio) {
+                return text;
+            }
+        }
         let result = match &self.backend {
             Backend::Proxy { url, app_key } => self.transcribe_proxy(url, app_key, audio, audio_secs),
             Backend::GoogleDirect { api_key } => self.transcribe_google(api_key, audio, audio_secs),
@@ -188,6 +219,13 @@ impl SttEngine for CloudSttEngine {
             }
             Err(e) => {
                 mic_log(&format!("CloudSTT: request failed: {}", e));
+                if is_credential_rejection(&e) {
+                    self.cloud_rejected.store(true, Ordering::Relaxed);
+                    mic_log("CloudSTT: credentials rejected, using local speech for this session");
+                }
+                if let Some(text) = self.local_fallback(audio) {
+                    return text;
+                }
                 // Details are in the log; the pupil gets a short message.
                 format!("Feil: {}", SERVICE_UNAVAILABLE)
             }
@@ -197,3 +235,48 @@ impl SttEngine for CloudSttEngine {
 
 /// Marker for a failed cloud request; the UI shows it translated.
 pub const SERVICE_UNAVAILABLE: &str = "fikk ikke kontakt med taletjeneren";
+
+/// "HTTP 401: ..." / "HTTP 403: ..." from the proxy or Google: the key is
+/// wrong, revoked or disabled, so the next request will fail the same way.
+fn is_credential_rejection(err: &str) -> bool {
+    err.starts_with("HTTP 401") || err.starts_with("HTTP 403")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, OnceLock};
+
+    struct Fixed(&'static str);
+    impl SttEngine for Fixed {
+        fn transcribe(&self, _audio: &[f32]) -> String { self.0.to_string() }
+    }
+
+    fn unreachable_cloud() -> CloudSttEngine {
+        // Port 9 on localhost refuses at once: a cloud failure without network.
+        CloudSttEngine::new("http://127.0.0.1:9", "k", "nb", "ingen tale")
+    }
+
+    #[test]
+    fn failed_cloud_uses_local_model() {
+        let slot: LocalFallback = Arc::new(OnceLock::new());
+        let _ = slot.set(Arc::new(Fixed("jeg skal gå på kino")));
+        let engine = unreachable_cloud().with_local_fallback(slot);
+        assert_eq!(engine.transcribe(&[0.0; 1600]), "jeg skal gå på kino");
+    }
+
+    #[test]
+    fn failed_cloud_without_local_model_reports_service_error() {
+        let slot: LocalFallback = Arc::new(OnceLock::new());
+        let engine = unreachable_cloud().with_local_fallback(slot);
+        assert_eq!(engine.transcribe(&[0.0; 1600]), format!("Feil: {}", SERVICE_UNAVAILABLE));
+    }
+
+    #[test]
+    fn rejected_key_is_detected() {
+        assert!(is_credential_rejection("HTTP 403: {\"error\": ...}"));
+        assert!(is_credential_rejection("HTTP 401: unauthorized"));
+        assert!(!is_credential_rejection("HTTP 503: busy"));
+        assert!(!is_credential_rejection("connection refused"));
+    }
+}

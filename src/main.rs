@@ -4811,6 +4811,10 @@ impl ContextApp {
                     self.ui_language.ui_no_speech_recognized(),
                 )
             };
+            // When the cloud fails (no network, revoked key) the final pass
+            // falls back to the local streaming model loaded below.
+            let fallback: stt::LocalFallback = std::sync::Arc::new(std::sync::OnceLock::new());
+            let cloud = cloud.with_local_fallback(fallback.clone());
             let _ = tx.send(WhisperLoadItem::Final(Ok(Box::new(cloud) as Box<dyn stt::SttEngine>)));
             let lang1 = self.language.clone();
             let ui_lang1 = self.ui_language.clone();
@@ -4818,10 +4822,14 @@ impl ContextApp {
                 .to_string_lossy()
                 .to_string();
             std::thread::spawn(move || {
-                let _ = tx.send(WhisperLoadItem::Streaming(
-                    stt::WhisperEngine::load(&dll_dir, &streaming_path, &*lang1, &*ui_lang1)
-                        .map(|mut e| { e.set_threads(stt::whisper_threads(6)); Box::new(e) as Box<dyn stt::SttEngine> })
-                ));
+                let loaded = stt::WhisperEngine::load(&dll_dir, &streaming_path, &*lang1, &*ui_lang1)
+                    .map(|mut e| {
+                        e.set_threads(stt::whisper_threads(6));
+                        let shared: std::sync::Arc<dyn stt::SttEngine> = std::sync::Arc::new(e);
+                        let _ = fallback.set(shared.clone());
+                        Box::new(stt::SharedEngine(shared)) as Box<dyn stt::SttEngine>
+                    });
+                let _ = tx.send(WhisperLoadItem::Streaming(loaded));
             });
         } else {
             let tx2 = tx.clone();
@@ -5220,6 +5228,8 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
                 ui.dictation_disabled().to_string()
             } else if detail.starts_with(stt::cloud::SERVICE_UNAVAILABLE) {
                 ui.speech_service_unavailable().to_string()
+            } else if detail.starts_with(stt::TOO_SLOW) {
+                ui.speech_too_slow().to_string()
             } else {
                 ui.microphone_error(detail)
             });
@@ -15152,6 +15162,15 @@ impl UiCopy {
     }
     fn speech_not_ready(self) -> &'static str {
         if self.en() { "Speech recognition is not ready yet. Check Settings for details." } else if self.nn() { "Talegjenkjenning er ikkje klar enno. Sjå Innstillingar for detaljar." } else { "Talegjenkjenning er ikke klar ennå. Se Innstillinger for detaljer." }
+    }
+    fn speech_too_slow(self) -> &'static str {
+        if self.en() {
+            "Speech recognition is too slow on this computer. Try shorter sentences."
+        } else if self.nn() {
+            "Talegjenkjenninga er for treg på denne maskina. Prøv kortare setningar."
+        } else {
+            "Talegjenkjenningen er for treg på denne maskinen. Prøv kortere setninger."
+        }
     }
     fn speech_service_unavailable(self) -> &'static str {
         if self.en() {
