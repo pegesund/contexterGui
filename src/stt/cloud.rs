@@ -188,9 +188,12 @@ impl SttEngine for CloudSttEngine {
             }
             Err(e) => {
                 mic_log(&format!("CloudSTT: request failed: {}", e));
-                format!("Feil: fikk ikke kontakt med taletjeneren ({})",
-                    e.chars().take(160).collect::<String>())
+                // Details are in the log; the pupil gets a short message.
+                format!("Feil: {}", SERVICE_UNAVAILABLE)
             }
         }
     }
 }
+
+/// Marker for a failed cloud request; the UI shows it translated.
+pub const SERVICE_UNAVAILABLE: &str = "fikk ikke kontakt med taletjeneren";

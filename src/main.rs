@@ -5218,6 +5218,8 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
             self.mic_result_text = None;
             self.whisper_error_text = Some(if detail.contains("Dictation") || detail.contains("Siri") {
                 ui.dictation_disabled().to_string()
+            } else if detail.starts_with(stt::cloud::SERVICE_UNAVAILABLE) {
+                ui.speech_service_unavailable().to_string()
             } else {
                 ui.microphone_error(detail)
             });
@@ -9301,9 +9303,13 @@ self.grammar_queue.clear();
                         _ => bridge::ErrorUnderlineColor::Blue,
                     };
                     marked = self.manager.mark_error_underline(e.word_doc_start, e.word_doc_end, ul_color);
-                    log!("Underline: range {}..{} for '{}' rule={} color={:?} ok={}",
-                        e.word_doc_start, e.word_doc_end, trunc(&e.word, 30), e.rule_name,
-                        match ul_color { bridge::ErrorUnderlineColor::Red => "red", _ => "blue" }, marked);
+                    // Apps without underline support (Notepad, browsers) fail
+                    // here on every frame; only log the successes.
+                    if marked {
+                        log!("Underline: range {}..{} for '{}' rule={} color={:?}",
+                            e.word_doc_start, e.word_doc_end, trunc(&e.word, 30), e.rule_name,
+                            match ul_color { bridge::ErrorUnderlineColor::Red => "red", _ => "blue" });
+                    }
                 }
                 e.underlined = marked;
             }
@@ -15146,6 +15152,15 @@ impl UiCopy {
     }
     fn speech_not_ready(self) -> &'static str {
         if self.en() { "Speech recognition is not ready yet. Check Settings for details." } else if self.nn() { "Talegjenkjenning er ikkje klar enno. Sjå Innstillingar for detaljar." } else { "Talegjenkjenning er ikke klar ennå. Se Innstillinger for detaljer." }
+    }
+    fn speech_service_unavailable(self) -> &'static str {
+        if self.en() {
+            "The speech service is not available right now. Please try again later."
+        } else if self.nn() {
+            "Taletenesta er ikkje tilgjengeleg akkurat no. Prøv igjen seinare."
+        } else {
+            "Taletjenesten er ikke tilgjengelig akkurat nå. Prøv igjen senere."
+        }
     }
     fn microphone_error(self, err: &str) -> String {
         if self.en() { format!("Microphone error: {}", err) } else { format!("Mikrofonfeil: {}", err) }

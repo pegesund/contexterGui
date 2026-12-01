@@ -129,7 +129,7 @@ mod windows_impl;
 #[cfg(target_os = "windows")]
 pub use windows_impl::WhisperEngine;
 
-mod cloud;
+pub(crate) mod cloud;
 pub use cloud::CloudSttEngine;
 
 #[cfg(target_os = "macos")]
