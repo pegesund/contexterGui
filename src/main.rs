@@ -5129,6 +5129,19 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
     }
 
     fn accept_mic_transcript(&mut self, text: String) {
+        // The macOS recognizer reports failures as "Feil: <system message>".
+        // Show a clear, translated message instead of inserting that text.
+        if let Some(detail) = text.strip_prefix("Feil: ") {
+            log!("STT error from recognizer: {}", detail);
+            let ui = ui_copy_for(self.ui_language.code());
+            self.mic_result_text = None;
+            self.whisper_error_text = Some(if detail.contains("Dictation") || detail.contains("Siri") {
+                ui.dictation_disabled().to_string()
+            } else {
+                ui.microphone_error(detail)
+            });
+            return;
+        }
         if self.transcript_language_mismatch(&text) {
             log!(
                 "STT language guard: rejected transcript for selected language {}: '{}'",
@@ -15040,6 +15053,15 @@ impl UiCopy {
     }
     fn hide_details(self) -> &'static str {
         if self.en() { "Hide details" } else if self.nn() { "Skjul detaljar" } else { "Skjul detaljer" }
+    }
+    fn dictation_disabled(self) -> &'static str {
+        if self.en() {
+            "Speech to text needs Dictation. Turn it on in System Settings > Keyboard > Dictation."
+        } else if self.nn() {
+            "Tale til tekst krev diktering. Slå det på i Systeminnstillingar > Tastatur > Diktering."
+        } else {
+            "Tale til tekst krever diktering. Slå det på i Systeminnstillinger > Tastatur > Diktering."
+        }
     }
     fn speech_not_ready(self) -> &'static str {
         if self.en() { "Speech recognition is not ready yet. Check Settings for details." } else if self.nn() { "Talegjenkjenning er ikkje klar enno. Sjå Innstillingar for detaljar." } else { "Talegjenkjenning er ikke klar ennå. Se Innstillinger for detaljer." }
