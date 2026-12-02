@@ -20,8 +20,13 @@ Required:
 Optional:
     SPELL_MAX_CONCURRENT=200 Google calls in flight per worker; beyond that
                              requests get 503 at once instead of queueing.
-    SPELL_RATE_PER_MIN=300   max requests per client IP per minute (a whole
-                             school often shares one public IP).
+    SPELL_RATE_PER_CLIENT_MIN=30
+                             max requests per Spell installation per minute
+                             (the X-Spell-Client header). This is the limit
+                             that applies to one pupil.
+    SPELL_RATE_PER_MIN=3000  max requests per client IP per minute. Only a
+                             safety net: a whole school shares one public IP,
+                             so this must stay far above one class's use.
 
 Run:
     pip install -r requirements.txt
@@ -36,6 +41,8 @@ Wire format (matches CloudSttEngine):
       Content-Type: audio/wav   (16 kHz mono 16-bit PCM WAV)
       X-Spell-Lang: no|nb|nn|en or nb-NO|nn-NO|en-US (default nb-NO)
       X-Spell-Key:  <app key>
+      X-Spell-Client: <installation id>  (random per installation, no
+                    personal data; requests without it share the per-IP limit)
     -> 200 {"text": "..."}
     GET /health -> {"ok": true, "backend": "..."}
 """
@@ -44,6 +51,7 @@ import asyncio
 import base64
 import hmac
 import os
+import re
 import struct
 import threading
 import time
@@ -54,6 +62,9 @@ from fastapi import FastAPI, Header, HTTPException, Request
 
 LANG_MAP = {"no": "nb-NO", "nb": "nb-NO", "nn": "nn-NO", "en": "en-US"}
 ALLOWED_LANGS = {"nb-NO", "nn-NO", "en-US"}
+# Installation ids are random tokens (UUIDs); bound the format so the rate
+# limiter's key space cannot be stuffed with arbitrary strings.
+CLIENT_ID_RE = re.compile(r"[A-Za-z0-9-]{8,64}")
 # Google sync recognize handles ~60 s; 16 kHz mono s16 = 32 KB/s.
 MAX_WAV_BYTES = 70 * 32000 + 44
 GOOGLE_V1_URL = "https://speech.googleapis.com/v1/speech:recognize"
@@ -66,7 +77,8 @@ class Config:
         self.sa_path = env.get("GOOGLE_APPLICATION_CREDENTIALS", "")
         self.project = env.get("SPELL_GCP_PROJECT", "")
         self.location = env.get("SPELL_GCP_LOCATION", "europe-west4")
-        self.rate_per_min = int(env.get("SPELL_RATE_PER_MIN", "300"))
+        self.rate_per_min = int(env.get("SPELL_RATE_PER_MIN", "3000"))
+        self.rate_per_client_min = int(env.get("SPELL_RATE_PER_CLIENT_MIN", "30"))
         self.max_concurrent = int(env.get("SPELL_MAX_CONCURRENT", "200"))
 
     @property
@@ -201,7 +213,8 @@ def create_app(cfg: Config = None, recognizer=None) -> FastAPI:
     """`async recognizer(wav, pcm, lang) -> str` can be injected for tests."""
     cfg = cfg or Config()
     cfg.check()
-    limiter = RateLimiter(cfg.rate_per_min)
+    ip_limiter = RateLimiter(cfg.rate_per_min)
+    client_limiter = RateLimiter(cfg.rate_per_client_min)
     in_flight = asyncio.Semaphore(cfg.max_concurrent)
 
     async def default_recognizer(wav: bytes, pcm: bytes, lang: str) -> str:
@@ -217,11 +230,19 @@ def create_app(cfg: Config = None, recognizer=None) -> FastAPI:
         request: Request,
         x_spell_lang: str = Header(default="nb-NO"),
         x_spell_key: str = Header(default=""),
+        x_spell_client: str = Header(default=""),
     ):
         if not hmac.compare_digest(x_spell_key.encode(), cfg.app_key.encode()):
             raise HTTPException(status_code=403, detail="bad app key")
         client_ip = request.client.host if request.client else "?"
-        if not limiter.allow(client_ip):
+        client_id = x_spell_client.strip()
+        if client_id and not CLIENT_ID_RE.fullmatch(client_id):
+            raise HTTPException(status_code=400, detail="bad client id")
+        # Per installation (one pupil) first; the per-IP limit is only a
+        # high ceiling, since a school shares one public IP.
+        if client_id and not client_limiter.allow(client_id):
+            raise HTTPException(status_code=429, detail="too many requests")
+        if not ip_limiter.allow(client_ip):
             raise HTTPException(status_code=429, detail="too many requests")
         # Refuse oversized uploads before reading them into memory.
         declared = request.headers.get("content-length")

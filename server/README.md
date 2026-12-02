@@ -71,9 +71,15 @@ the Cloud console). `SPELL_MAX_CONCURRENT` (default 200 per worker) answers
 
 ## Limits
 
-`SPELL_RATE_PER_MIN` (default 300) per client IP — a school often shares one
-public IP. Behind a reverse proxy all requests come from 127.0.0.1, so set
-the limit at the reverse proxy instead, or raise this one.
+Limits are per Spell installation, not per IP: each Spell sends a random
+installation id (`X-Spell-Client`, no personal data), and a whole school
+shares one public IP.
+
+- `SPELL_RATE_PER_CLIENT_MIN` (default 30): requests per installation (one
+  pupil) per minute.
+- `SPELL_RATE_PER_MIN` (default 3000): requests per client IP per minute, only
+  a safety net. Behind a reverse proxy every request comes from 127.0.0.1, so
+  this then caps all traffic: raise it or set the limit at the reverse proxy.
 
 ## Tests
 

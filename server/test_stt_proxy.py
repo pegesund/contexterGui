@@ -20,8 +20,10 @@ def wav(samples=16000, rate=16000, channels=1, bits=16):
             + b"data" + struct.pack("<I", len(data)) + data)
 
 
-def make_client(rate=30, recognizer=None):
-    cfg = stt_proxy.Config({"SPELL_APP_KEY": "k1", "SPELL_GOOGLE_API_KEY": "g", "SPELL_RATE_PER_MIN": str(rate)})
+def make_client(rate=30, recognizer=None, per_client=30):
+    cfg = stt_proxy.Config({"SPELL_APP_KEY": "k1", "SPELL_GOOGLE_API_KEY": "g",
+                            "SPELL_RATE_PER_MIN": str(rate),
+                            "SPELL_RATE_PER_CLIENT_MIN": str(per_client)})
     calls = []
 
     async def fake(w, pcm, lang):
@@ -32,9 +34,11 @@ def make_client(rate=30, recognizer=None):
     return TestClient(app), calls
 
 
-def post(client, body, key="k1", lang="nb"):
-    return client.post("/transcribe", content=body,
-                       headers={"Content-Type": "audio/wav", "X-Spell-Key": key, "X-Spell-Lang": lang})
+def post(client, body, key="k1", lang="nb", client_id=None):
+    headers = {"Content-Type": "audio/wav", "X-Spell-Key": key, "X-Spell-Lang": lang}
+    if client_id is not None:
+        headers["X-Spell-Client"] = client_id
+    return client.post("/transcribe", content=body, headers=headers)
 
 
 def test_transcribes_valid_wav():
@@ -82,6 +86,30 @@ def test_rate_limit_per_ip():
     assert post(c, wav()).status_code == 200
     assert post(c, wav()).status_code == 200
     assert post(c, wav()).status_code == 429
+
+
+def test_rate_limit_is_per_installation_not_per_school_ip():
+    # Whole school behind one IP: one pupil hitting the limit must not
+    # block the classmates.
+    c, _ = make_client(rate=1000, per_client=2)
+    a, b = "pupil-aaaa-1111", "pupil-bbbb-2222"
+    assert post(c, wav(), client_id=a).status_code == 200
+    assert post(c, wav(), client_id=a).status_code == 200
+    assert post(c, wav(), client_id=a).status_code == 429
+    assert post(c, wav(), client_id=b).status_code == 200
+
+
+def test_ip_limit_still_caps_all_installations():
+    c, _ = make_client(rate=3, per_client=100)
+    for i in range(3):
+        assert post(c, wav(), client_id=f"pupil-{i:04d}-x").status_code == 200
+    assert post(c, wav(), client_id="pupil-9999-x").status_code == 429
+
+
+def test_rejects_malformed_client_id():
+    c, _ = make_client()
+    assert post(c, wav(), client_id="bad id with spaces").status_code == 400
+    assert post(c, wav(), client_id="x" * 65).status_code == 400
 
 
 def test_provider_error_is_not_echoed():
