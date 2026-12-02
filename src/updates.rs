@@ -42,8 +42,17 @@ struct LatestThenApiSource {
 
 impl LatestThenApiSource {
     fn new() -> Self {
+        // SPELL_UPDATE_FEED_URL points the check at another folder of
+        // release files (testing an update against a local web server).
+        let latest_url = std::env::var("SPELL_UPDATE_FEED_URL")
+            .ok()
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| LATEST_DOWNLOAD_URL.to_string());
+        if latest_url != LATEST_DOWNLOAD_URL {
+            crate::log!("UpdateService: feed URL overridden: {}", latest_url);
+        }
         Self {
-            latest: HttpSource::new(LATEST_DOWNLOAD_URL),
+            latest: HttpSource::new(latest_url),
             api: GithubSource::new(RELEASES_REPO_URL, None, false),
             used_api: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
