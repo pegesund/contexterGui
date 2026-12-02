@@ -140,6 +140,7 @@ impl CloudSttEngine {
             .set("Content-Type", "audio/wav")
             .set("X-Spell-Lang", &self.lang)
             .set("X-Spell-Key", app_key)
+            .set("X-Spell-Client", &installation_id())
             .send_bytes(&wav)
             .map_err(|e| e.to_string())?;
         let body: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
@@ -280,3 +281,88 @@ mod tests {
         assert!(!is_credential_rejection("connection refused"));
     }
 }
+
+/// Anonymous id of this Spell installation, sent to the speech proxy so it
+/// can limit each installation (one pupil) instead of a whole school's
+/// shared IP. Random, created once, stored next to Spell's data; it carries
+/// no personal data.
+pub fn installation_id() -> String {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let path = crate::downloader::data_dir().join("config/installation_id");
+        load_or_create_id(&path)
+    })
+    .clone()
+}
+
+fn load_or_create_id(path: &std::path::Path) -> String {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        let existing = existing.trim();
+        if is_valid_id(existing) {
+            return existing.to_string();
+        }
+    }
+    let id = random_id();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, &id);
+    id
+}
+
+/// Same format the proxy accepts: 8-64 of [A-Za-z0-9-].
+fn is_valid_id(id: &str) -> bool {
+    (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// 128 random bits as 32 hex chars. `RandomState` is seeded from the OS
+/// random source; two independent states give two 64-bit halves.
+fn random_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let half = || {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        );
+        h.write_u32(std::process::id());
+        h.finish()
+    };
+    format!("{:016x}{:016x}", half(), half())
+}
+
+#[cfg(test)]
+mod installation_id_tests {
+    use super::*;
+
+    #[test]
+    fn id_is_created_once_and_reused() {
+        let dir = std::env::temp_dir().join(format!("spell-id-test-{}", random_id()));
+        let path = dir.join("config/installation_id");
+        let first = load_or_create_id(&path);
+        assert!(is_valid_id(&first), "{first}");
+        assert_eq!(first.len(), 32);
+        assert_eq!(load_or_create_id(&path), first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ids_differ_between_installations() {
+        assert_ne!(random_id(), random_id());
+    }
+
+    #[test]
+    fn corrupt_file_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("spell-id-test-{}", random_id()));
+        let path = dir.join("config/installation_id");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "not a valid id!").unwrap();
+        let id = load_or_create_id(&path);
+        assert!(is_valid_id(&id));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
