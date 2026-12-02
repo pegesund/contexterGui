@@ -20,13 +20,77 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use velopack::sources::GithubSource;
+use velopack::sources::{GithubSource, HttpSource, UpdateSource};
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager};
 
 const RELEASES_REPO_URL: &str = "https://github.com/pegesund/spell_binaries";
+/// Files of the newest release, served by GitHub without the API: no
+/// 60-requests-per-hour limit, which a school (all PCs behind one public IP)
+/// would otherwise hit.
+const LATEST_DOWNLOAD_URL: &str = "https://github.com/pegesund/spell_binaries/releases/latest/download";
+
+/// Reads the update feed from the newest release's files first; only if that
+/// fails (e.g. the newest release has no build for this platform yet) falls
+/// back to the GitHub API, which looks through the last releases.
+#[derive(Clone)]
+struct LatestThenApiSource {
+    latest: HttpSource,
+    api: GithubSource,
+    /// Set when the feed came from the API, so downloads use the API too.
+    used_api: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LatestThenApiSource {
+    fn new() -> Self {
+        Self {
+            latest: HttpSource::new(LATEST_DOWNLOAD_URL),
+            api: GithubSource::new(RELEASES_REPO_URL, None, false),
+            used_api: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+}
+
+impl UpdateSource for LatestThenApiSource {
+    fn get_release_feed(
+        &self,
+        channel: &str,
+        app: &velopack::bundle::Manifest,
+        staged_user_id: &str,
+    ) -> Result<velopack::VelopackAssetFeed, velopack::Error> {
+        use std::sync::atomic::Ordering;
+        match self.latest.get_release_feed(channel, app, staged_user_id) {
+            Ok(feed) if !feed.Assets.is_empty() => {
+                self.used_api.store(false, Ordering::Relaxed);
+                Ok(feed)
+            }
+            other => {
+                crate::log!(
+                    "UpdateService: latest-release feed for '{}' unavailable ({}), asking GitHub API",
+                    channel,
+                    match &other { Ok(_) => "empty".to_string(), Err(e) => e.to_string() }
+                );
+                self.used_api.store(true, Ordering::Relaxed);
+                self.api.get_release_feed(channel, app, staged_user_id)
+            }
+        }
+    }
+
+    fn download_release_entry(
+        &self,
+        asset: &velopack::VelopackAsset,
+        local_file: &std::path::Path,
+        progress_sender: Option<std::sync::mpsc::Sender<i16>>,
+    ) -> Result<(), velopack::Error> {
+        if self.used_api.load(std::sync::atomic::Ordering::Relaxed) {
+            self.api.download_release_entry(asset, local_file, progress_sender)
+        } else {
+            self.latest.download_release_entry(asset, local_file, progress_sender)
+        }
+    }
+}
 /// Re-check at this cadence after the initial startup poll. 6 hours matches
-/// Concentrate's PreLoginUpdateGate cadence and is gentle on the GitHub API
-/// rate limit (60 unauthenticated req/hr per IP — we use ~4/day).
+/// Concentrate's PreLoginUpdateGate cadence. Checks normally read the newest
+/// release's files directly (no API rate limit); see LatestThenApiSource.
 const POLL_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const REMOTE_EMPTY_MESSAGE: &str = "Update feed is unavailable. Please try again later.";
 
@@ -82,7 +146,7 @@ impl UpdateService {
     /// unconditionally and the UI hides itself based on `status()`.
     pub fn new() -> Self {
         crate::log!("UpdateService::new() — repo={}", RELEASES_REPO_URL);
-        let source = GithubSource::new(RELEASES_REPO_URL, None, false);
+        let source = LatestThenApiSource::new();
         // None options → defaults; None locator → auto-locate which fails
         // (returns Err) when this exe isn't sitting inside a Velopack-managed
         // app bundle. We treat that as the "NotInstalled" sentinel.
@@ -248,6 +312,31 @@ mod tests {
         match remote_empty_status() {
             Status::Error { message } => assert_eq!(message, REMOTE_EMPTY_MESSAGE),
             status => panic!("expected update-feed error, got {status:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::*;
+
+    /// Talks to the real GitHub releases; run by hand:
+    /// cargo test --release --bin spell update_feed_live -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn update_feed_live() {
+        let src = LatestThenApiSource::new();
+        let app = velopack::bundle::Manifest::default();
+        for channel in ["win", "osx-arm64"] {
+            let feed = src.get_release_feed(channel, &app, "test").expect("feed");
+            let newest = feed.Assets.iter().map(|a| a.Version.clone()).max().unwrap_or_default();
+            println!(
+                "FEED {channel}: assets={} newest={} via_api={}",
+                feed.Assets.len(),
+                newest,
+                src.used_api.load(std::sync::atomic::Ordering::Relaxed)
+            );
+            assert!(!feed.Assets.is_empty());
         }
     }
 }
