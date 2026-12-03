@@ -14384,7 +14384,7 @@ impl ContextApp {
                                         .stroke(egui::Stroke::new(1.0, active_color))
                                         .corner_radius(14.0)
                                         .min_size(egui::vec2(0.0, 30.0 * s));
-                                    if ui.add(btn).clicked() {
+                                    if ui.add(btn).activation_clicked() {
                                         settings_tab = *idx;
                                     }
                                 }
@@ -14442,7 +14442,7 @@ impl ContextApp {
                                 ui.add_space(8.0);
                                 if ui.add(egui::Button::new(
                                     egui::RichText::new(lang_for_settings.ui_edit()).size(15.0 * s)
-                                ).min_size(egui::vec2(0.0, 28.0 * s))).clicked() {
+                                ).min_size(egui::vec2(0.0, 28.0 * s))).activation_clicked() {
                                     open_userdict = true;
                                 }
                             });
@@ -14457,14 +14457,14 @@ impl ContextApp {
                                 if ui.selectable_label(
                                     new_whisper_mode == 0,
                                     egui::RichText::new(lang_for_settings.ui_stt_fast_model()).size(body),
-                                ).clicked() {
+                                ).activation_clicked() {
                                     new_whisper_mode = 0;
                                 }
                                 ui.add_space(6.0);
                                 if ui.selectable_label(
                                     new_whisper_mode == 1,
                                     egui::RichText::new(lang_for_settings.ui_stt_best_model()).size(body),
-                                ).clicked() {
+                                ).activation_clicked() {
                                     new_whisper_mode = 1;
                                 }
                                 // Cloud STT — only offered when a proxy URL is
@@ -14478,7 +14478,7 @@ impl ContextApp {
                                     if ui.selectable_label(
                                         new_whisper_mode == 2,
                                         egui::RichText::new("Sky (server)").size(body),
-                                    ).clicked() {
+                                    ).activation_clicked() {
                                         new_whisper_mode = 2;
                                     }
                                 }
@@ -14513,7 +14513,7 @@ impl ContextApp {
                                         is_selected,
                                         egui::RichText::new(&label).size(body),
                                     );
-                                    if resp.clicked() && ready {
+                                    if resp.activation_clicked() && ready {
                                         selected_voice = Some(voice.name.clone());
                                     }
                                 }
@@ -14527,7 +14527,7 @@ impl ContextApp {
                                     if ui.selectable_label(
                                         is_selected,
                                         egui::RichText::new(&voice.name).size(body),
-                                    ).clicked() {
+                                    ).activation_clicked() {
                                         selected_voice = Some(voice.name.clone());
                                     }
                                 }
@@ -14576,7 +14576,7 @@ impl ContextApp {
                                         new_theme == *idx,
                                         egui::RichText::new(*label).size(body).color(tc.text).background_color(tc.bg),
                                     );
-                                    if resp.clicked() {
+                                    if resp.activation_clicked() {
                                         new_theme = *idx;
                                     }
                                 }
@@ -14611,14 +14611,14 @@ impl ContextApp {
                             ui.horizontal(|ui| {
                                 let minus = ui.add(egui::Button::new(egui::RichText::new("  −  ").size(body)));
                                 minus.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, settings_copy.decrease_size()));
-                                if minus.clicked() {
+                                if minus.activation_clicked() {
                                     new_ui_scale = (new_ui_scale - 0.1).max(0.5);
                                 }
                                 ui.label(egui::RichText::new(format!("{:.0}%", new_ui_scale * 100.0)).size(body)
                                     .color(active_color));
                                 let plus = ui.add(egui::Button::new(egui::RichText::new("  +  ").size(body)));
                                 plus.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, settings_copy.increase_size()));
-                                if plus.clicked() {
+                                if plus.activation_clicked() {
                                     new_ui_scale = (new_ui_scale + 0.1).min(2.5);
                                 }
                             });
@@ -14704,14 +14704,14 @@ impl ContextApp {
                                         // Already downloaded — offer to activate
                                         if ui.add(egui::Button::new(
                                             egui::RichText::new(settings_copy.activate()).size(15.0 * s)
-                                        )).clicked() {
+                                        )).activation_clicked() {
                                             switch_to_language = Some(lang.code.to_string());
                                         }
                                     } else {
                                         // Not downloaded — offer to download + activate
                                         if ui.add(egui::Button::new(
                                             egui::RichText::new(settings_copy.download()).size(15.0 * s)
-                                        )).clicked() {
+                                        )).activation_clicked() {
                                             switch_to_language = Some(lang.code.to_string());
                                         }
                                     }
@@ -14773,7 +14773,7 @@ impl ContextApp {
                                         if ui.button(
                                             egui::RichText::new(settings_copy.check_for_updates())
                                                 .size(12.0 * s),
-                                        ).clicked() {
+                                        ).activation_clicked() {
                                             self.update_service.check_now();
                                         }
                                     });
@@ -14788,7 +14788,7 @@ impl ContextApp {
                                         if ui.button(
                                             egui::RichText::new(settings_copy.download_and_restart())
                                                 .size(13.0 * s),
-                                        ).clicked() {
+                                        ).activation_clicked() {
                                             self.update_service.download_and_restart();
                                         }
                                     });
@@ -14815,7 +14815,7 @@ impl ContextApp {
                                         ).on_hover_text(message);
                                         if ui.button(
                                             egui::RichText::new(settings_copy.try_again()).size(12.0 * s),
-                                        ).clicked() {
+                                        ).activation_clicked() {
                                             self.update_service.check_now();
                                         }
                                     });
@@ -15332,6 +15332,31 @@ fn response_clicked(ui: &egui::Ui, resp: &egui::Response, use_press_event: bool)
         })
     } else {
         resp.clicked()
+    }
+}
+
+/// Click for windows that may not be active (Settings): macOS and Windows
+/// spend the first click on activating the window, so the release alone
+/// never makes a `clicked()`. Count the mouse-down there, like the toolbar.
+trait ActivationClick {
+    fn activation_clicked(&self) -> bool;
+}
+
+impl ActivationClick for egui::Response {
+    fn activation_clicked(&self) -> bool {
+        if !cfg!(any(target_os = "windows", target_os = "macos")) {
+            return self.clicked();
+        }
+        self.enabled()
+            && self.ctx.input(|i| {
+                press_event_hits_response(
+                    i.pointer.button_pressed(egui::PointerButton::Primary),
+                    self.hovered(),
+                    i.pointer.interact_pos(),
+                    self.rect,
+                    cfg!(target_os = "macos"),
+                )
+            })
     }
 }
 
