@@ -8,6 +8,7 @@
 #[macro_use]
 pub mod logging;
 
+mod editor_service;
 mod bert_worker;
 mod bridge;
 pub mod downloader;
@@ -16129,6 +16130,12 @@ fn main() -> eframe::Result {
     platform::macos::configure_swipl_home_env();
     #[cfg(target_os = "windows")]
     platform::windows::configure_swipl_home_env();
+
+    // Private child-process protocol. No network listener, GUI, updates or cloud calls.
+    if std::env::args().any(|a| a == "--editor-service") {
+        editor_service::run();
+        return Ok(());
+    }
 
     // Refresh the S3-distributed cloud-STT config in the background — the
     // settings UI and mode-2 engine read the cached file whenever needed.
