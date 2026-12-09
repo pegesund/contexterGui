@@ -16,7 +16,7 @@ path = "src/lib.rs"
 # screen reader (they use TTS for content, not navigation), so the loss
 # of VoiceOver integration is acceptable for v1.
 # To re-enable later (after upstream fix): default-features = true
-eframe = { version = "0.34", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.34", default-features = false, features = ["default_fonts"] }
 egui = "0.34"
 anyhow = "1"
 redb = "2"
@@ -42,7 +42,7 @@ rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"]
 # an update; UpdateManager + GithubSource poll pegesund/spell_binaries for new
 # releases. Pinned to the explicit pre-release tag because crates.io publishes
 # velopack only as `0.0.X-g<sha>` and `0.0` won't pick those up.
-velopack = "=0.0.1589-ga2c5a97"
+velopack = { version = "=0.0.1589-ga2c5a97", features = ["public-utils"] }
 # log: brought in transitively by velopack (it uses log::info!/warn!/error!).
 # We declare it explicitly so we can install a forwarder that routes those
 # entries into our LOG_FILE — without an installed logger every velopack
@@ -61,7 +61,14 @@ fst = { version = "0.4", features = ["levenshtein"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+eframe = { version = "0.34", default-features = false, features = ["glow", "wayland", "x11"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
+# Native Settings and the toolbar use separate views. Metal keeps a surface
+# for each instead of switching a shared CGL context between the windows.
+eframe = { version = "0.34", default-features = false, features = ["wgpu_no_default_features"] }
+wgpu = { version = "29", default-features = false, features = ["metal"] }
 accessibility-sys = "0.1"
 core-foundation = "0.10"
 core-graphics = "0.24"

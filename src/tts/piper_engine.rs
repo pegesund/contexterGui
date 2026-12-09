@@ -54,6 +54,35 @@ pub fn voice_matches_language(voice_id: &str, lang_code: &str) -> bool {
 struct SpeakCmd {
     voice_id: String,
     text: String,
+    /// Value of `generation` when this request was made; audio from an
+    /// older request is dropped.
+    generation: u64,
+}
+
+/// One synthesized sentence waiting for the playback thread.
+struct Chunk {
+    path: PathBuf,
+    samples: Vec<f32>,
+    sample_rate: u32,
+    generation: u64,
+}
+
+/// Splits text for sentence-by-sentence reading: on newlines (callers mark
+/// sentence ends with '\n') and after . ! ? followed by whitespace.
+pub(crate) fn speech_chunks(text: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    for line in text.split('\n') {
+        let mut current = String::new();
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            current.push(c);
+            if matches!(c, '.' | '!' | '?') && chars.peek().map_or(false, |n| n.is_whitespace()) {
+                chunks.push(std::mem::take(&mut current));
+            }
+        }
+        chunks.push(current);
+    }
+    chunks.into_iter().map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect()
 }
 
 enum LoadedVoice {
@@ -63,6 +92,7 @@ enum LoadedVoice {
 
 pub struct PiperTtsEngine {
     sender: mpsc::Sender<SpeakCmd>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
     speaking: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     current_voice: RwLock<String>,
@@ -76,11 +106,46 @@ impl PiperTtsEngine {
         let stop = Arc::new(AtomicBool::new(false));
 
         let asset_dir_w = asset_dir.clone();
-        let speaking_w = speaking.clone();
         let stop_w = stop.clone();
 
+        let generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+        // Playback thread: plays synthesized sentences in order while the
+        // synthesis thread prepares the next one, so reading starts after
+        // the first sentence instead of after the whole selection.
+        let (play_tx, play_rx) = mpsc::channel::<Chunk>();
+        {
+            let stop_p = stop.clone();
+            let gen_p = generation.clone();
+            let speaking_p = speaking.clone();
+            std::thread::spawn(move || {
+                while let Ok(chunk) = play_rx.recv() {
+                    let should_stop = || {
+                        stop_p.load(Ordering::Relaxed)
+                            || gen_p.load(Ordering::Relaxed) != chunk.generation
+                    };
+                    if !should_stop() {
+                        speaking_p.store(true, Ordering::Relaxed);
+                        if !play_wav(&chunk.path, &chunk.samples, chunk.sample_rate, &should_stop) {
+                            crate::log!("Piper TTS: playback failed for {}", chunk.path.display());
+                        }
+                        speaking_p.store(false, Ordering::Relaxed);
+                    }
+                    let _ = std::fs::remove_file(&chunk.path);
+                }
+            });
+        }
+
+        let gen_w = generation.clone();
+        let preload_voice = default_voice.clone();
         std::thread::spawn(move || {
-            let mut loaded: Option<(String, LoadedVoice)> = None;
+            // Load the default voice now: on slow PCs loading takes seconds,
+            // which otherwise delays the first read aloud.
+            let mut loaded: Option<(String, LoadedVoice)> =
+                match load_voice(&preload_voice, &asset_dir_w, &espeak_binary) {
+                    Ok(v) => Some((preload_voice.clone(), v)),
+                    Err(_) => None,
+                };
             while let Ok(mut cmd) = rx.recv() {
                 while let Ok(newer) = rx.try_recv() {
                     cmd = newer;
@@ -105,48 +170,45 @@ impl PiperTtsEngine {
                     }
                 }
 
-                let synth_result = match &mut loaded {
-                    Some((_, LoadedVoice::Norwegian(v))) => v.synthesize(&cmd.text),
-                    Some((_, LoadedVoice::English(v))) => v.synthesize(&cmd.text),
-                    None => continue,
-                };
-                let synth = match synth_result {
-                    Ok(r) => r,
-                    Err(e) => {
-                        eprintln!("Piper TTS: synth failed: {}", e);
-                        continue;
+                for sentence in speech_chunks(&cmd.text) {
+                    if stop_w.load(Ordering::Relaxed)
+                        || gen_w.load(Ordering::Relaxed) != cmd.generation
+                    {
+                        break;
                     }
-                };
-
-                let tmp_path = match temp_wav_path() {
-                    Some(p) => p,
-                    None => {
+                    let synth_result = match &mut loaded {
+                        Some((_, LoadedVoice::Norwegian(v))) => v.synthesize(&sentence),
+                        Some((_, LoadedVoice::English(v))) => v.synthesize(&sentence),
+                        None => break,
+                    };
+                    let synth = match synth_result {
+                        Ok(r) => r,
+                        Err(e) => {
+                            eprintln!("Piper TTS: synth failed: {}", e);
+                            continue;
+                        }
+                    };
+                    let Some(path) = temp_wav_path() else {
                         eprintln!("Piper TTS: no temp dir available");
+                        break;
+                    };
+                    if let Err(e) = write_wav(path.to_str().unwrap_or(""), &synth.samples, synth.sample_rate) {
+                        eprintln!("Piper TTS: write_wav failed: {}", e);
                         continue;
                     }
-                };
-                if let Err(e) = write_wav(
-                    tmp_path.to_str().unwrap_or(""),
-                    &synth.samples,
-                    synth.sample_rate,
-                ) {
-                    eprintln!("Piper TTS: write_wav failed: {}", e);
-                    continue;
+                    let _ = play_tx.send(Chunk {
+                        path,
+                        samples: synth.samples,
+                        sample_rate: synth.sample_rate,
+                        generation: cmd.generation,
+                    });
                 }
-
-                speaking_w.store(true, Ordering::Relaxed);
-                if !play_wav(&tmp_path, &synth.samples, synth.sample_rate, &stop_w) {
-                    eprintln!("Piper TTS: playback failed for {}", tmp_path.display());
-                    crate::log!("Piper TTS: playback failed for {}", tmp_path.display());
-                }
-                speaking_w.store(false, Ordering::Relaxed);
-
-                let _ = std::fs::remove_file(&tmp_path);
             }
         });
 
         PiperTtsEngine {
             sender: tx,
+            generation,
             speaking,
             stop,
             current_voice: RwLock::new(default_voice),
@@ -274,7 +336,7 @@ fn temp_wav_path() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn play_wav(path: &Path, samples: &[f32], sample_rate: u32, stop: &AtomicBool) -> bool {
+fn play_wav(path: &Path, samples: &[f32], sample_rate: u32, should_stop: &dyn Fn() -> bool) -> bool {
     use libloading::{Library, Symbol};
     use std::os::windows::ffi::OsStrExt;
 
@@ -314,7 +376,7 @@ fn play_wav(path: &Path, samples: &[f32], sample_rate: u32, stop: &AtomicBool) -
     let duration_ms = (samples.len() as u64 * 1000) / sample_rate.max(1) as u64 + 200;
     let start = std::time::Instant::now();
     while start.elapsed().as_millis() < duration_ms as u128 {
-        if stop.load(Ordering::Relaxed) {
+        if should_stop() {
             unsafe {
                 play(std::ptr::null(), 0, 0);
             }
@@ -326,11 +388,11 @@ fn play_wav(path: &Path, samples: &[f32], sample_rate: u32, stop: &AtomicBool) -
 }
 
 #[cfg(target_os = "macos")]
-fn play_wav(path: &Path, _samples: &[f32], _sample_rate: u32, stop: &AtomicBool) -> bool {
+fn play_wav(path: &Path, _samples: &[f32], _sample_rate: u32, should_stop: &dyn Fn() -> bool) -> bool {
     let child = std::process::Command::new("afplay").arg(path).spawn().ok();
     if let Some(mut c) = child {
         loop {
-            if stop.load(Ordering::Relaxed) {
+            if should_stop() {
                 let _ = c.kill();
                 let _ = c.wait();
                 break;
@@ -350,17 +412,20 @@ fn play_wav(path: &Path, _samples: &[f32], _sample_rate: u32, stop: &AtomicBool)
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn play_wav(_path: &Path, _samples: &[f32], _sample_rate: u32, _stop: &AtomicBool) -> bool {
+fn play_wav(_path: &Path, _samples: &[f32], _sample_rate: u32, _should_stop: &dyn Fn() -> bool) -> bool {
     false
 }
 
 impl TtsEngine for PiperTtsEngine {
     fn speak(&self, text: &str) {
         let voice_id = self.current_voice.read().unwrap().clone();
-        self.stop.store(true, Ordering::Release);
+        // A new request replaces the current one: bumping the generation
+        // stops its playback and drops its queued sentences.
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.sender.send(SpeakCmd {
             voice_id,
             text: text.to_string(),
+            generation,
         });
     }
 
@@ -393,5 +458,26 @@ impl TtsEngine for PiperTtsEngine {
 
     fn set_voice(&self, name: &str) {
         *self.current_voice.write().unwrap() = name.to_string();
+    }
+}
+
+
+#[cfg(test)]
+mod speech_chunk_tests {
+    use super::speech_chunks;
+
+    #[test]
+    fn splits_on_sentence_ends_and_newlines() {
+        assert_eq!(
+            speech_chunks("Jeg leser. Vi går hjem! Kommer du?\nNy linje"),
+            vec!["Jeg leser.", "Vi går hjem!", "Kommer du?", "Ny linje"]
+        );
+    }
+
+    #[test]
+    fn keeps_decimals_and_single_words_whole() {
+        assert_eq!(speech_chunks("Det koster 2.50 kroner"), vec!["Det koster 2.50 kroner"]);
+        assert_eq!(speech_chunks("hjem"), vec!["hjem"]);
+        assert!(speech_chunks("  \n ").is_empty());
     }
 }

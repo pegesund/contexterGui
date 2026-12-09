@@ -170,7 +170,13 @@ pub fn speak_word(word: &str) {
 pub fn speak_selected_text(text: &str, language_code: &str) {
     if let Some(e) = ENGINE.get() {
         let prepared = prepare_text_for_speech(text);
-        e.speak(&expand_selection_symbols(&prepared, language_code));
+        // Split into sentences BEFORE punctuation is spelled out ("." ->
+        // "punktum"), so Piper can start reading after the first sentence.
+        let spoken: Vec<String> = piper_engine::speech_chunks(&prepared)
+            .iter()
+            .map(|sentence| expand_selection_symbols(sentence, language_code))
+            .collect();
+        e.speak(&spoken.join("\n"));
     }
 }
 

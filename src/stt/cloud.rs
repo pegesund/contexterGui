@@ -19,11 +19,19 @@ enum Backend {
     GoogleDirect { api_key: String },
 }
 
+/// Local engine to use when the cloud request fails. Filled in once the
+/// local streaming model has loaded (it loads in parallel with the cloud).
+pub type LocalFallback = std::sync::Arc<std::sync::OnceLock<std::sync::Arc<dyn SttEngine>>>;
+
 pub struct CloudSttEngine {
     backend: Backend,
     lang: String,
     no_speech_msg: String,
     agent: ureq::Agent,
+    fallback: Option<LocalFallback>,
+    /// Set after the provider rejects our credentials (401/403): retrying
+    /// is pointless for this session, go straight to the local model.
+    cloud_rejected: std::sync::atomic::AtomicBool,
 }
 
 impl CloudSttEngine {
@@ -38,6 +46,8 @@ impl CloudSttEngine {
             agent: ureq::AgentBuilder::new()
                 .timeout(std::time::Duration::from_secs(30))
                 .build(),
+            fallback: None,
+            cloud_rejected: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -50,7 +60,22 @@ impl CloudSttEngine {
             agent: ureq::AgentBuilder::new()
                 .timeout(std::time::Duration::from_secs(30))
                 .build(),
+            fallback: None,
+            cloud_rejected: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub fn with_local_fallback(mut self, fallback: LocalFallback) -> Self {
+        self.fallback = Some(fallback);
+        self
+    }
+
+    fn local_fallback(&self, audio: &[f32]) -> Option<String> {
+        let engine = self.fallback.as_ref()?.get()?;
+        let start = std::time::Instant::now();
+        let text = engine.transcribe(audio);
+        mic_log(&format!("CloudSTT: used local speech instead ({:.1}s)", start.elapsed().as_secs_f64()));
+        Some(text)
     }
 
     /// Whisper-style 2-letter codes → BCP-47 as Google wants them.
@@ -115,6 +140,7 @@ impl CloudSttEngine {
             .set("Content-Type", "audio/wav")
             .set("X-Spell-Lang", &self.lang)
             .set("X-Spell-Key", app_key)
+            .set("X-Spell-Client", &installation_id())
             .send_bytes(&wav)
             .map_err(|e| e.to_string())?;
         let body: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
@@ -173,6 +199,12 @@ impl SttEngine for CloudSttEngine {
         let audio_secs = audio.len() as f64 / 16000.0;
         let start = std::time::Instant::now();
 
+        use std::sync::atomic::Ordering;
+        if self.cloud_rejected.load(Ordering::Relaxed) {
+            if let Some(text) = self.local_fallback(audio) {
+                return text;
+            }
+        }
         let result = match &self.backend {
             Backend::Proxy { url, app_key } => self.transcribe_proxy(url, app_key, audio, audio_secs),
             Backend::GoogleDirect { api_key } => self.transcribe_google(api_key, audio, audio_secs),
@@ -188,9 +220,149 @@ impl SttEngine for CloudSttEngine {
             }
             Err(e) => {
                 mic_log(&format!("CloudSTT: request failed: {}", e));
-                format!("Feil: fikk ikke kontakt med taletjeneren ({})",
-                    e.chars().take(160).collect::<String>())
+                if is_credential_rejection(&e) {
+                    self.cloud_rejected.store(true, Ordering::Relaxed);
+                    mic_log("CloudSTT: credentials rejected, using local speech for this session");
+                }
+                if let Some(text) = self.local_fallback(audio) {
+                    return text;
+                }
+                // Details are in the log; the pupil gets a short message.
+                format!("Feil: {}", SERVICE_UNAVAILABLE)
             }
         }
     }
 }
+
+/// Marker for a failed cloud request; the UI shows it translated.
+pub const SERVICE_UNAVAILABLE: &str = "fikk ikke kontakt med taletjeneren";
+
+/// "HTTP 401: ..." / "HTTP 403: ..." from the proxy or Google: the key is
+/// wrong, revoked or disabled, so the next request will fail the same way.
+fn is_credential_rejection(err: &str) -> bool {
+    err.starts_with("HTTP 401") || err.starts_with("HTTP 403")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, OnceLock};
+
+    struct Fixed(&'static str);
+    impl SttEngine for Fixed {
+        fn transcribe(&self, _audio: &[f32]) -> String { self.0.to_string() }
+    }
+
+    fn unreachable_cloud() -> CloudSttEngine {
+        // Port 9 on localhost refuses at once: a cloud failure without network.
+        CloudSttEngine::new("http://127.0.0.1:9", "k", "nb", "ingen tale")
+    }
+
+    #[test]
+    fn failed_cloud_uses_local_model() {
+        let slot: LocalFallback = Arc::new(OnceLock::new());
+        let _ = slot.set(Arc::new(Fixed("jeg skal gå på kino")));
+        let engine = unreachable_cloud().with_local_fallback(slot);
+        assert_eq!(engine.transcribe(&[0.0; 1600]), "jeg skal gå på kino");
+    }
+
+    #[test]
+    fn failed_cloud_without_local_model_reports_service_error() {
+        let slot: LocalFallback = Arc::new(OnceLock::new());
+        let engine = unreachable_cloud().with_local_fallback(slot);
+        assert_eq!(engine.transcribe(&[0.0; 1600]), format!("Feil: {}", SERVICE_UNAVAILABLE));
+    }
+
+    #[test]
+    fn rejected_key_is_detected() {
+        assert!(is_credential_rejection("HTTP 403: {\"error\": ...}"));
+        assert!(is_credential_rejection("HTTP 401: unauthorized"));
+        assert!(!is_credential_rejection("HTTP 503: busy"));
+        assert!(!is_credential_rejection("connection refused"));
+    }
+}
+
+/// Anonymous id of this Spell installation, sent to the speech proxy so it
+/// can limit each installation (one pupil) instead of a whole school's
+/// shared IP. Random, created once, stored next to Spell's data; it carries
+/// no personal data.
+pub fn installation_id() -> String {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let path = crate::downloader::data_dir().join("config/installation_id");
+        load_or_create_id(&path)
+    })
+    .clone()
+}
+
+fn load_or_create_id(path: &std::path::Path) -> String {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        let existing = existing.trim();
+        if is_valid_id(existing) {
+            return existing.to_string();
+        }
+    }
+    let id = random_id();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, &id);
+    id
+}
+
+/// Same format the proxy accepts: 8-64 of [A-Za-z0-9-].
+fn is_valid_id(id: &str) -> bool {
+    (8..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// 128 random bits as 32 hex chars. `RandomState` is seeded from the OS
+/// random source; two independent states give two 64-bit halves.
+fn random_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let half = || {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        );
+        h.write_u32(std::process::id());
+        h.finish()
+    };
+    format!("{:016x}{:016x}", half(), half())
+}
+
+#[cfg(test)]
+mod installation_id_tests {
+    use super::*;
+
+    #[test]
+    fn id_is_created_once_and_reused() {
+        let dir = std::env::temp_dir().join(format!("spell-id-test-{}", random_id()));
+        let path = dir.join("config/installation_id");
+        let first = load_or_create_id(&path);
+        assert!(is_valid_id(&first), "{first}");
+        assert_eq!(first.len(), 32);
+        assert_eq!(load_or_create_id(&path), first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ids_differ_between_installations() {
+        assert_ne!(random_id(), random_id());
+    }
+
+    #[test]
+    fn corrupt_file_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("spell-id-test-{}", random_id()));
+        let path = dir.join("config/installation_id");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "not a valid id!").unwrap();
+        let id = load_or_create_id(&path);
+        assert!(is_valid_id(&id));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+

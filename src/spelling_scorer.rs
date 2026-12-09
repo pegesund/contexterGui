@@ -566,6 +566,20 @@ mod candidate_generation_tests {
 /// `compound_fst` must be `Some` whenever `uses_compound_lookup()` is true
 /// or no fuzzy candidates will be produced. Conversely, `compound_fst` is
 /// ignored when `uses_compound_lookup()` is false.
+/// Common Bokmål words and their Nynorsk form (only offered under Nynorsk,
+/// and only if the Nynorsk form is in the dictionary).
+const BOKMAL_TO_NYNORSK: &[(&str, &str)] = &[
+    ("hjem", "heim"), ("hjemme", "heime"), ("hjemmefra", "heimanfrå"),
+    ("ikke", "ikkje"), ("jeg", "eg"), ("hva", "kva"), ("hvem", "kven"),
+    ("hvor", "kvar"), ("hvordan", "korleis"), ("hvorfor", "kvifor"),
+    ("noe", "noko"), ("noen", "nokon"), ("mye", "mykje"), ("bare", "berre"),
+    ("også", "òg"), ("nå", "no"), ("fikk", "fekk"), ("gikk", "gjekk"),
+    ("dem", "dei"), ("deres", "deira"), ("hennes", "hennar"), ("sier", "seier"),
+    ("vært", "vore"), ("fra", "frå"), ("hvis", "viss"), ("hver", "kvar"),
+    ("skole", "skule"), ("skolen", "skulen"), ("uke", "veke"), ("uka", "veka"),
+    ("kirke", "kyrkje"), ("syk", "sjuk"),
+];
+
 pub fn find_candidates_pipeline(
     analyzer: &mtag::Analyzer,
     compound_fst: Option<&fst::raw::Fst<Vec<u8>>>,
@@ -748,6 +762,17 @@ pub fn find_candidates_pipeline(
                     edit_distances.entry(wl.clone()).or_insert(dist);
                     candidates.push(wl);
                 }
+            }
+        }
+    }
+
+    // Source 5b: Nynorsk form of a common Bokmål word. Pupils writing
+    // Nynorsk often type the Bokmål word ("hjem", "ikke"); the Nynorsk form
+    // can be 2+ edits away ("heim"), so fuzzy search alone never offers it.
+    if lang.code() == "nn" {
+        if let Some((_, nn)) = BOKMAL_TO_NYNORSK.iter().find(|(nb, _)| *nb == word_lower) {
+            if analyzer.has_word(nn) && seen.insert(nn.to_string()) {
+                candidates.push(nn.to_string());
             }
         }
     }
@@ -1430,5 +1455,43 @@ pub fn score_and_rerank(
         reranked
     } else {
         weighted
+    }
+}
+
+#[cfg(test)]
+mod bokmal_to_nynorsk_tests {
+    use super::{find_candidates_pipeline, BOKMAL_TO_NYNORSK};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    fn analyzer(file: &str) -> mtag::Analyzer {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rustSpell/mtag-rs/data").join(file);
+        mtag::Analyzer::new(p.to_str().unwrap()).expect("dict")
+    }
+
+    #[test]
+    fn nynorsk_offers_nynorsk_form_of_bokmal_word() {
+        let nn = analyzer("fullform_nn.mfst");
+        let empty = HashMap::new();
+        for (word, want) in [("hjem", "heim"), ("hjemme", "heime"), ("ikke", "ikkje")] {
+            let got = find_candidates_pipeline(&nn, None, None, &[], &empty, word, "", &language::NynorskLanguage);
+            assert!(got.iter().any(|(c, _)| c == want), "{word}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn every_nynorsk_form_is_in_the_dictionary() {
+        let nn = analyzer("fullform_nn.mfst");
+        for (nb, nnw) in BOKMAL_TO_NYNORSK {
+            assert!(nn.has_word(nnw), "{nb} -> {nnw} missing from nn dictionary");
+        }
+    }
+
+    #[test]
+    fn bokmal_does_not_get_nynorsk_forms() {
+        let nb = analyzer("fullform_bm.mfst");
+        let empty = HashMap::new();
+        let got = find_candidates_pipeline(&nb, None, None, &[], &empty, "hjemm", "", &language::BokmalLanguage);
+        assert!(!got.iter().any(|(c, _)| c == "heim" || c == "heime"), "{got:?}");
     }
 }

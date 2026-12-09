@@ -11,6 +11,7 @@ pub mod logging;
 mod editor_service;
 mod bert_worker;
 mod bridge;
+mod cpu_check;
 pub mod downloader;
 mod grammar_actor;
 mod latext_no;
@@ -98,6 +99,12 @@ struct UserSettings {
     /// to pupils. Used when non-empty and stt_cloud_url is empty.
     #[serde(default)]
     stt_google_api_key: String,
+    /// The one-time CPU speed check has run (see cpu_check.rs).
+    #[serde(default)]
+    cpu_checked: bool,
+    /// Result of that check: too slow for local speech recognition.
+    #[serde(default)]
+    weak_cpu: bool,
 }
 
 fn default_true() -> bool { true }
@@ -127,6 +134,8 @@ impl Default for UserSettings {
             stt_cloud_url: String::new(),
             stt_cloud_key: String::new(),
             stt_google_api_key: String::new(),
+            cpu_checked: false,
+            weak_cpu: false,
         }
     }
 }
@@ -143,6 +152,26 @@ fn settings_path() -> PathBuf {
     };
     let _ = std::fs::create_dir_all(&dir);
     dir.join("settings.json")
+}
+
+/// First startup only: measure the CPU. A weak machine (too slow for local
+/// Whisper) is switched to cloud transcription when a cloud server is
+/// configured and the user still has the default speech mode. Stored in
+/// settings so it runs once; users can still change the mode in Settings.
+fn apply_first_run_cpu_check(mut s: UserSettings) -> UserSettings {
+    if s.cpu_checked {
+        return s;
+    }
+    let check = cpu_check::run();
+    log!("CPU check: {}", check.detail);
+    s.cpu_checked = true;
+    s.weak_cpu = check.weak;
+    if check.weak && s.whisper_mode == 1 && load_stt_cloud_config().is_configured() {
+        s.whisper_mode = 2;
+        log!("CPU check: weak CPU — speech recognition switched to cloud mode");
+    }
+    save_settings(&s);
+    s
 }
 
 fn load_settings() -> UserSettings {
@@ -229,7 +258,7 @@ struct CachedSentenceVerdict {
 const SENTENCE_CACHE_CAP: usize = 20_000;
 // v7 invalidates persisted verdicts produced before the current Nynorsk
 // ranking behavior. Cached suggestions are replayed ahead of live scoring.
-const SENTENCE_CACHE_SCHEMA: &str = "lang-key-v7-fresh-spelling-ranking";
+const SENTENCE_CACHE_SCHEMA: &str = "lang-key-v8-diacritic-variants";
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct SentenceCache {
@@ -1234,6 +1263,48 @@ fn known_word_spelling_variants_for_analyzer(
     variants
 }
 
+/// A valid word may still be a typo for a word with æ/ø/å typed without
+/// the special letter ("boker" for "bøker", "gar" for "går"). Offer the
+/// single-letter swap only when the variant is far more common, so pairs
+/// where both words are normal ("for"/"før") are left alone; BERT then
+/// decides in context.
+const DIACRITIC_VARIANT_MIN_RATIO: u64 = 20;
+
+fn diacritic_variants_by_frequency(
+    analyzer: &mtag::Analyzer,
+    lang: &str,
+    lower: &str,
+    wordfreq: &HashMap<String, u64>,
+) -> Vec<String> {
+    if !matches!(lang, "nb" | "nn" | "no") || !analyzer.has_word(lower) {
+        return Vec::new();
+    }
+    let typed_freq = wordfreq.get(lower).copied().unwrap_or(0);
+    let chars: Vec<char> = lower.chars().collect();
+    let mut out = Vec::new();
+    for (i, c) in chars.iter().enumerate() {
+        let swaps: &[char] = match c {
+            'a' => &['å', 'æ'],
+            'o' => &['ø'],
+            'e' => &['æ'],
+            _ => continue,
+        };
+        for swap in swaps {
+            let mut v = chars.clone();
+            v[i] = *swap;
+            let variant: String = v.into_iter().collect();
+            let freq = wordfreq.get(&variant).copied().unwrap_or(0);
+            if freq > 0
+                && freq >= typed_freq.saturating_mul(DIACRITIC_VARIANT_MIN_RATIO).max(1)
+                && analyzer.has_word(&variant)
+            {
+                out.push(variant);
+            }
+        }
+    }
+    out
+}
+
 fn reading_pos_set(analyzer: &mtag::Analyzer, word: &str) -> std::collections::HashSet<String> {
     let mut pos = std::collections::HashSet::new();
     if let Some(readings) = analyzer.dict_lookup(word) {
@@ -1251,7 +1322,7 @@ mod cross_language_barrier_tests {
         error_paragraph_matches_surface,
         find_word_doc_range_at_position, has_mixed_non_titlecase,
         browser_route_key, route_key_for_context, known_word_spelling_variants_for_analyzer,
-        paragraph_id_matches_bridge,
+        paragraph_id_matches_bridge, is_word_scoped_paragraph_id,
         async_response_matches_active_route,
         grammar_response_sentence_hash, rescore_spelling_response,
         sentence_cache_entry_replayable, sentence_cache_key_for_language,
@@ -1462,6 +1533,29 @@ mod cross_language_barrier_tests {
 
         let katen = known_word_spelling_variants_for_analyzer(&analyzer, "nb", "katen");
         assert!(katen.iter().any(|candidate| candidate == "katten"), "got {katen:?}");
+    }
+
+    #[test]
+    fn diacritic_variants_need_a_much_more_common_word() {
+        let wf_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../rustSpell/mtag-rs/data/wordfreq_bm.tsv");
+        let alt = dirs::data_dir().unwrap_or_default().join("Spell/data/lang/nb/wordfreq_bm.tsv");
+        let path = if wf_path.exists() { wf_path } else { alt };
+        if !path.exists() {
+            eprintln!("skip: no wordfreq_bm.tsv");
+            return;
+        }
+        let wf = nostos_cognio::wordfreq::load_wordfreq(&path, 10);
+        let analyzer = bokmal_analyzer();
+        let v = |w: &str| super::diacritic_variants_by_frequency(&analyzer, "nb", w, &wf);
+        for w in ["boker", "gar", "sa", "gra", "for", "na", "mote", "lope", "ar", "far", "han", "har", "kan", "var", "fra", "las", "tar", "dor", "hore", "kopt"] {
+            println!("DIAC {w:6} -> {:?}", v(w));
+        }
+        assert!(v("boker").contains(&"bøker".to_string()));
+        assert!(v("gar").contains(&"går".to_string()));
+        assert!(v("for").is_empty(), "for: {:?}", v("for"));
+        assert!(v("har").is_empty() && v("kan").is_empty() && v("var").is_empty());
+        assert!(super::diacritic_variants_by_frequency(&analyzer, "en", "gar", &wf).is_empty());
     }
 
     #[test]
@@ -4289,6 +4383,8 @@ impl ContextApp {
         saved_settings: UserSettings,
         paths: ResolvedPaths,
     ) -> Self {
+        let saved_settings = apply_first_run_cpu_check(saved_settings);
+        stt::set_skip_live_partials(saved_settings.weak_cpu);
         let platform = platform::create_platform();
         platform.init_runtime();
 
@@ -4690,7 +4786,7 @@ impl ContextApp {
             std::thread::spawn(move || {
                 let _ = tx.send(WhisperLoadItem::Final(
                     stt::WhisperEngine::load(&dll_dir, &model_path, &*lang0, &*ui_lang0)
-                        .map(|mut e| { e.set_threads(6); Box::new(e) as Box<dyn stt::SttEngine> })
+                        .map(|mut e| { e.set_threads(stt::whisper_threads(6)); Box::new(e) as Box<dyn stt::SttEngine> })
                 ));
             });
         } else if mode == 2 {
@@ -4716,6 +4812,10 @@ impl ContextApp {
                     self.ui_language.ui_no_speech_recognized(),
                 )
             };
+            // When the cloud fails (no network, revoked key) the final pass
+            // falls back to the local streaming model loaded below.
+            let fallback: stt::LocalFallback = std::sync::Arc::new(std::sync::OnceLock::new());
+            let cloud = cloud.with_local_fallback(fallback.clone());
             let _ = tx.send(WhisperLoadItem::Final(Ok(Box::new(cloud) as Box<dyn stt::SttEngine>)));
             let lang1 = self.language.clone();
             let ui_lang1 = self.ui_language.clone();
@@ -4723,10 +4823,14 @@ impl ContextApp {
                 .to_string_lossy()
                 .to_string();
             std::thread::spawn(move || {
-                let _ = tx.send(WhisperLoadItem::Streaming(
-                    stt::WhisperEngine::load(&dll_dir, &streaming_path, &*lang1, &*ui_lang1)
-                        .map(|mut e| { e.set_threads(6); Box::new(e) as Box<dyn stt::SttEngine> })
-                ));
+                let loaded = stt::WhisperEngine::load(&dll_dir, &streaming_path, &*lang1, &*ui_lang1)
+                    .map(|mut e| {
+                        e.set_threads(stt::whisper_threads(6));
+                        let shared: std::sync::Arc<dyn stt::SttEngine> = std::sync::Arc::new(e);
+                        let _ = fallback.set(shared.clone());
+                        Box::new(stt::SharedEngine(shared)) as Box<dyn stt::SttEngine>
+                    });
+                let _ = tx.send(WhisperLoadItem::Streaming(loaded));
             });
         } else {
             let tx2 = tx.clone();
@@ -4748,13 +4852,13 @@ impl ContextApp {
             std::thread::spawn(move || {
                 let _ = tx2.send(WhisperLoadItem::Streaming(
                     stt::WhisperEngine::load(&dll2, &streaming_path, &*lang1, &*ui_lang1)
-                        .map(|mut e| { e.set_threads(4); Box::new(e) as Box<dyn stt::SttEngine> })
+                        .map(|mut e| { e.set_threads(stt::whisper_threads(4)); Box::new(e) as Box<dyn stt::SttEngine> })
                 ));
             });
             std::thread::spawn(move || {
                 let _ = tx.send(WhisperLoadItem::Final(
                     stt::WhisperEngine::load(&dll_dir, &final_path, &*lang2, &*ui_lang2)
-                        .map(|mut e| { e.set_threads(8); Box::new(e) as Box<dyn stt::SttEngine> })
+                        .map(|mut e| { e.set_threads(stt::whisper_threads(8)); Box::new(e) as Box<dyn stt::SttEngine> })
                 ));
             });
         }
@@ -5088,17 +5192,50 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
         if Self::is_code_like_spelling_token(&lower) {
             return Vec::new();
         }
-        if self.is_cross_language_spelling_token(&lower, sentence_ctx) {
-            return Vec::new();
-        }
         let analyzer = match &self.analyzer {
             Some(analyzer) => analyzer,
             None => return Vec::new(),
         };
-        known_word_spelling_variants_for_analyzer(analyzer, self.language.code(), &lower)
+        let diacritic = self
+            .wordfreq
+            .as_deref()
+            .map(|wf| diacritic_variants_by_frequency(analyzer, self.language.code(), &lower, wf))
+            .unwrap_or_default();
+        if self.is_cross_language_spelling_token(&lower, sentence_ctx) {
+            // "gar", "sa", "dor" are also English words, but in a Norwegian
+            // sentence they are far more likely "går", "så", "dør". Keep the
+            // æ/ø/å candidates unless the sentence itself looks foreign.
+            if diacritic.is_empty() || self.sentence_foreign_context_score(sentence_ctx, &lower) >= 2 {
+                return Vec::new();
+            }
+            return diacritic;
+        }
+        let mut variants =
+            known_word_spelling_variants_for_analyzer(analyzer, self.language.code(), &lower);
+        variants.extend(diacritic);
+        variants.sort();
+        variants.dedup();
+        variants
     }
 
     fn accept_mic_transcript(&mut self, text: String) {
+        // The macOS recognizer reports failures as "Feil: <system message>".
+        // Show a clear, translated message instead of inserting that text.
+        if let Some(detail) = text.strip_prefix("Feil: ") {
+            log!("STT error from recognizer: {}", detail);
+            let ui = ui_copy_for(self.ui_language.code());
+            self.mic_result_text = None;
+            self.whisper_error_text = Some(if detail.contains("Dictation") || detail.contains("Siri") {
+                ui.dictation_disabled().to_string()
+            } else if detail.starts_with(stt::cloud::SERVICE_UNAVAILABLE) {
+                ui.speech_service_unavailable().to_string()
+            } else if detail.starts_with(stt::TOO_SLOW) {
+                ui.speech_too_slow().to_string()
+            } else {
+                ui.microphone_error(detail)
+            });
+            return;
+        }
         if self.transcript_language_mismatch(&text) {
             log!(
                 "STT language guard: rejected transcript for selected language {}: '{}'",
@@ -9177,9 +9314,13 @@ self.grammar_queue.clear();
                         _ => bridge::ErrorUnderlineColor::Blue,
                     };
                     marked = self.manager.mark_error_underline(e.word_doc_start, e.word_doc_end, ul_color);
-                    log!("Underline: range {}..{} for '{}' rule={} color={:?} ok={}",
-                        e.word_doc_start, e.word_doc_end, trunc(&e.word, 30), e.rule_name,
-                        match ul_color { bridge::ErrorUnderlineColor::Red => "red", _ => "blue" }, marked);
+                    // Apps without underline support (Notepad, browsers) fail
+                    // here on every frame; only log the successes.
+                    if marked {
+                        log!("Underline: range {}..{} for '{}' rule={} color={:?}",
+                            e.word_doc_start, e.word_doc_end, trunc(&e.word, 30), e.rule_name,
+                            match ul_color { bridge::ErrorUnderlineColor::Red => "red", _ => "blue" });
+                    }
                 }
                 e.underlined = marked;
             }
@@ -9771,6 +9912,16 @@ fn rule_color(rule_name: &str) -> egui::Color32 {
 }
 
 impl eframe::App for ContextApp {
+    #[cfg(target_os = "macos")]
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // eframe skips update when Settings completely covers the toolbar.
+        // Submit only the independent native child pass here. An embedded
+        // window would paint into the hidden parent and must wait for update.
+        if !ctx.embed_viewports() && ctx.input(|i| i.viewport().visible() == Some(false)) {
+            self.render_settings_window(ctx);
+        }
+    }
+
     // eframe 0.34 requires `ui` but still calls the deprecated `update`
     // right before it — all rendering stays in `update` (Context-based
     // panels). Migrating to the root-Ui API is 0.35 work.
@@ -10900,15 +11051,9 @@ impl eframe::App for ContextApp {
                 if !new_ctx.word.is_empty() || !new_ctx.sentence.is_empty() || new_ctx.masked_sentence.is_some() {
                     // Save the foreground HWND only when we got useful context
                     // (prevents saving Slack/terminal HWND when just switching windows)
-                    if fg.handle != 0 {
-                        let our_title = "Spell";
-                        if !fg.title.contains(our_title)
-                            && !fg.title.starts_with("Forslag")
-                            && !fg.title.starts_with("Regelinfo")
-                        {
-                            self.app_handle = Some(fg.handle);
-                            self.manager.set_target_hwnd(fg.handle);
-                        }
+                    if fg.handle != 0 && fg.pid != 0 && fg.pid != std::process::id() {
+                        self.app_handle = Some(fg.handle);
+                        self.manager.set_target_hwnd(fg.handle);
                     }
                     // Cursor moved or word changed — clear stale suggestions and queues
                     if new_ctx.masked_sentence != self.context.masked_sentence
@@ -11564,7 +11709,7 @@ impl eframe::App for ContextApp {
 
         // Width: wider when the pencil panel is showing (its rows have an
         // action-button cluster that needs the room). Otherwise compact.
-        let win_w = s * if pencil_visible && !slack_layout { 420.0 } else { 320.0 };
+        let win_w = s * if pencil_visible && !slack_layout { 420.0 } else { 380.0 };
 
         let mut content_rows = 0.0_f32;
         if bulb_visible {
@@ -11599,7 +11744,8 @@ impl eframe::App for ContextApp {
         // toolbar-only state small; the old 90 px floor made the popup look
         // like an empty panel was still open.
         let base_h = if bulb_visible {
-            58.0
+            // +18 for the "Fullfør ordet / Neste ord" heading row.
+            76.0
         } else if pencil_visible {
             60.0
         } else if suggestion_status_visible {
@@ -11901,8 +12047,11 @@ impl eframe::App for ContextApp {
         // Toolbar at bottom
         let tts_speaking = tts::is_speaking();
         let ocr_is_busy = self.ocr_receiver.is_some();
+        let icon_size = 20.0 * s;
         egui::TopBottomPanel::top("toolbar").frame(toolbar_frame).show(ctx, |ui| {
             let header_resp = ui.horizontal(|ui| {
+                // Same gap between every toolbar icon.
+                ui.spacing_mut().item_spacing.x = 6.0 * s;
                 let sep = egui::Color32::from_rgb(180, 170, 140);
                 let active = egui::Color32::from_rgb(0, 70, 160);
                 let inactive = egui::Color32::from_rgb(100, 100, 100);
@@ -11915,7 +12064,7 @@ impl eframe::App for ContextApp {
                 // 💡 Forslag — toggle word/next-word suggestions panel
                 let bulb_color = if self.show_completions && self.selected_tab == 0 { active } else { inactive };
                 let bulb_resp = ax_icon(ui,
-                    "\u{1F4A1}", 16.0 * s, bulb_color,
+                    "\u{1F4A1}", icon_size, bulb_color,
                     self.ui_language.ui_suggestions(),
                 );
                 if toolbar_clicked(ui, &bulb_resp, toolbar_mouse_down_click) {
@@ -11946,10 +12095,12 @@ impl eframe::App for ContextApp {
                 } else if has_grammar {
                     egui::Color32::from_rgb(220, 50, 50)
                 } else {
-                    egui::Color32::from_rgb(0, 160, 60)
+                    // Clean: same blue as the other active icons; red stays
+                    // reserved for "you have errors".
+                    active
                 };
                 let pen_resp = ax_icon(ui,
-                    "\u{270F}", 16.0 * s, pen_color,
+                    "\u{270F}", icon_size, pen_color,
                     self.ui_language.ui_grammar(),
                 );
                 if toolbar_clicked(ui, &pen_resp, toolbar_mouse_down_click) {
@@ -11980,7 +12131,7 @@ impl eframe::App for ContextApp {
                         let stop_resp = ui.add(egui::Button::new(
                             egui::RichText::new("■").size(12.0 * s).color(egui::Color32::WHITE)
                         ).fill(egui::Color32::from_rgb(200, 40, 40))
-                         .min_size(egui::vec2(22.0, 16.0))
+                         .min_size(egui::vec2(28.0 * s, 28.0 * s))
                         ).on_hover_text(self.ui_language.ui_stop_recording());
                         if response_clicked(ui, &stop_resp, toolbar_mouse_down_click) {
                             if let Some(handle) = &self.mic_handle {
@@ -11999,7 +12150,7 @@ impl eframe::App for ContextApp {
                     let mic_color = inactive;
                     let whisper_ready = self.whisper_engine.is_some();
                     let mic_resp = ax_icon(ui,
-                        "\u{1F3A4}", 13.0 * s, mic_color,
+                        "\u{1F3A4}", icon_size, mic_color,
                         self.ui_language.ui_speech_recognition(),
                     );
                     if toolbar_clicked(ui, &mic_resp, toolbar_mouse_down_click) {
@@ -12033,7 +12184,7 @@ impl eframe::App for ContextApp {
                     let stop_resp = ui.add(egui::Button::new(
                         egui::RichText::new("■").size(12.0 * s).color(egui::Color32::WHITE)
                     ).fill(egui::Color32::from_rgb(200, 40, 40))
-                     .min_size(egui::vec2(22.0, 16.0))
+                     .min_size(egui::vec2(28.0 * s, 28.0 * s))
                     ).on_hover_text(self.ui_language.ui_stop_reading());
                     if response_clicked(ui, &stop_resp, toolbar_mouse_down_click) {
                         tts::stop_speaking();
@@ -12041,7 +12192,7 @@ impl eframe::App for ContextApp {
                     }
                 } else {
                     let speak_resp = ax_icon(ui,
-                        "▶", 14.0 * s, inactive,
+                        "▶", icon_size, inactive,
                         self.ui_language.ui_read_selected_text(),
                     );
                     if toolbar_clicked(ui, &speak_resp, toolbar_mouse_down_click) {
@@ -12085,11 +12236,11 @@ impl eframe::App for ContextApp {
                         .count();
                     if err_count > 0 {
                         ui.add_space(8.0);
-                        ui.label(egui::RichText::new(self.ui_language.ui_tip()).size(9.0 * s).color(egui::Color32::from_rgb(120, 120, 120)));
+                        ui.label(egui::RichText::new(self.ui_language.ui_tip()).size(11.0 * s).color(egui::Color32::from_rgb(120, 120, 120)));
                         ui.label(egui::RichText::new(format!("{}", err_count)).size(12.0 * s).strong().color(egui::Color32::from_rgb(180, 60, 60)));
                         if !self.llm_waiting {
                             let fix_all_resp = ax_icon(ui,
-                                "✨", 14.0 * s, egui::Color32::from_rgb(0, 120, 220),
+                                "✨", 18.0 * s, egui::Color32::from_rgb(0, 120, 220),
                                 self.ui_language.ui_ai_fix_all(),
                             );
                             if toolbar_clicked(ui, &fix_all_resp, toolbar_mouse_down_click) {
@@ -12109,10 +12260,11 @@ impl eframe::App for ContextApp {
 
                 // --- Right side: drag area, 📌 ⚙ – ✕ ---
                 let remaining = ui.available_rect_before_wrap();
-                let right_w = (112.0 * s).max(100.0); // 📌 + ⚙ + – + ✕ + right padding
+                // Reserve the four trailing controls and their gaps before allocating the drag area.
+                let right_w = 4.0 * (toolbar_button_side(icon_size) + ui.spacing().item_spacing.x) + 5.0 * s;
                 let drag_rect = egui::Rect::from_min_max(
                     remaining.min,
-                    egui::pos2(remaining.max.x - right_w, remaining.max.y),
+                    egui::pos2((remaining.max.x - right_w).max(remaining.min.x), remaining.max.y),
                 );
                 let drag_resp = ui.allocate_rect(drag_rect, egui::Sense::drag());
                 if drag_resp.drag_started() && !self.follow_cursor {
@@ -12120,11 +12272,7 @@ impl eframe::App for ContextApp {
                 }
 
                 // 📌 Follow cursor toggle
-                let pin_color = if self.follow_cursor {
-                    egui::Color32::from_rgb(0, 120, 60)
-                } else {
-                    egui::Color32::from_rgb(160, 160, 160)
-                };
+                let pin_color = if self.follow_cursor { active } else { inactive };
                 // Phase 14: UI strings come from the runtime-selected
                 // language stored on ContextApp.
                 let pin_tooltip = if self.follow_cursor {
@@ -12133,7 +12281,7 @@ impl eframe::App for ContextApp {
                     self.ui_language.ui_pin_cursor_off()
                 };
                 let pin_resp = ax_icon(ui,
-                    "\u{1F4CC}", 14.0 * s, pin_color,
+                    "\u{1F4CC}", icon_size, pin_color,
                     pin_tooltip,
                 );
                 if toolbar_clicked(ui, &pin_resp, toolbar_mouse_down_click) {
@@ -12152,7 +12300,7 @@ impl eframe::App for ContextApp {
                 );
                 let gear_resp = ax_icon(
                     ui,
-                    "\u{2699}", 16.0 * s, settings_color,
+                    "\u{2699}", icon_size, settings_color,
                     self.ui_language.ui_settings(),
                 );
                 if update_available {
@@ -12178,7 +12326,7 @@ impl eframe::App for ContextApp {
 
                 // ▁ Minimize
                 let minimize_resp = ax_icon(ui,
-                    "–", 14.0 * s, inactive,
+                    "–", icon_size, inactive,
                     self.ui_language.ui_minimize(),
                 );
                 // OS window state must use a completed click. The mouse-down
@@ -12201,7 +12349,7 @@ impl eframe::App for ContextApp {
 
                 // ✕ Close
                 let close_resp = ax_close_icon(ui,
-                    16.0 * s, egui::Color32::from_rgb(120, 120, 120),
+                    icon_size, egui::Color32::from_rgb(120, 120, 120),
                     self.ui_language.ui_close(),
                 );
                 if toolbar_clicked(ui, &close_resp, toolbar_mouse_down_click) {
@@ -12371,7 +12519,23 @@ impl eframe::App for ContextApp {
                     let has_right_only = !self.open_completions.is_empty() && self.completions.is_empty();
 
                     let has_tts = tts::tts_available();
-                    let icon_w: f32 = if has_tts { 18.0 * s } else { 0.0 };
+                    let icon_w: f32 = if has_tts { 22.0 * s } else { 0.0 };
+                    // Column headings, so pupils can tell "finish this word"
+                    // from "next word".
+                    let (head_complete, head_next) = match self.ui_language.code() {
+                        "en" => ("Complete word", "Next word"),
+                        _ => ("Fullfør ordet", "Neste ord"),
+                    };
+                    let heading = |ui: &mut egui::Ui, text: &str, w: f32| {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 16.0 * s), egui::Sense::hover());
+                        ui.painter().text(
+                            egui::pos2(rect.min.x + icon_w, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            text.to_uppercase(),
+                            egui::FontId::proportional(9.5 * s),
+                            theme.muted,
+                        );
+                    };
                     let completions_hover_zoom = self.hover_zoom;
                     let render_row = |ui: &mut egui::Ui, comp: &Completion, _idx: usize, is_selected: bool, is_top: bool, col_width: f32| -> (bool, bool) {
                         let marker = if is_selected { "▸ " } else { "  " };
@@ -12395,9 +12559,12 @@ impl eframe::App for ContextApp {
                             })
                         } else { resp };
                         if is_selected {
-                            ui.painter().rect_filled(rect, 2.0, theme.info);
+                            ui.painter().rect_filled(rect, 4.0, theme.info);
                         } else if hovered {
-                            ui.painter().rect_filled(rect, 2.0, tint_bg(theme.bg, theme.info, 0.15));
+                            ui.painter().rect_filled(rect, 4.0, tint_bg(theme.bg, theme.info, 0.15));
+                        } else if is_top {
+                            // Best suggestion: soft green chip, not just green text.
+                            ui.painter().rect_filled(rect, 4.0, tint_bg(theme.bg, theme.ok, 0.12));
                         }
 
                         // Speaker icon at the left edge, vertically centered
@@ -12406,7 +12573,7 @@ impl eframe::App for ContextApp {
                             let icon_fg = if is_selected { egui::Color32::from_rgba_premultiplied(230, 230, 230, 255) }
                                 else { theme.muted };
                             let icon_center = egui::pos2(rect.min.x + icon_w * 0.5, rect.center().y);
-                            ui.painter().text(icon_center, egui::Align2::CENTER_CENTER, "🔊", egui::FontId::proportional(9.0 * s), icon_fg);
+                            ui.painter().text(icon_center, egui::Align2::CENTER_CENTER, "🔊", egui::FontId::proportional(12.0 * s), icon_fg);
 
                             // Check if click was in the icon area
                             if response_clicked(ui, &resp, toolbar_mouse_down_click) {
@@ -12436,6 +12603,11 @@ impl eframe::App for ContextApp {
                         let avail_w = ui.available_width();
                         let col_w = (avail_w - 2.0) / 2.0;
                         let max_rows = self.completions.len().max(self.open_completions.len());
+                        ui.horizontal(|ui| {
+                            heading(ui, head_complete, col_w);
+                            ui.add_space(2.0);
+                            heading(ui, head_next, col_w);
+                        });
                         for row in 0..max_rows {
                             ui.horizontal(|ui| {
                                 if row < self.completions.len() {
@@ -12459,6 +12631,7 @@ impl eframe::App for ContextApp {
                     } else if has_right_only {
                         // No prefix typed — show right column (next-word predictions) as single list
                         let avail_w = ui.available_width();
+                        heading(ui, head_next, avail_w);
                         for (i, comp) in self.open_completions.iter().enumerate() {
                             let is_sel = sel == Some(i);
                             let is_top = i == 0 && sel.is_none();
@@ -13864,663 +14037,7 @@ impl eframe::App for ContextApp {
             }
         });
 
-        // Settings window (separate OS window, dyslexia-friendly large fonts)
-        if self.show_settings_window {
-            let mut do_close = false;
-            let quality = self.quality;
-            let grammar_completion = self.grammar_completion;
-            let whisper_mode = self.whisper_mode;
-            let speak_on_space = self.speak_on_space;
-            let ui_scale = self.ui_scale;
-            let dict_count = self.user_dict.as_ref().map_or(0, |ud| ud.list_words().len());
-            let bridge_name = self.manager.active_bridge_name().to_string();
-            let load_errors: Vec<String> = self.load_errors.clone();
-
-            let mut new_quality = quality;
-            let mut new_whisper_mode = whisper_mode;
-            // "Sky (server)" is offered when the S3-distributed config (or a
-            // local settings.json override) provides a cloud endpoint.
-            let stt_cloud_available = load_stt_cloud_config().is_configured();
-            let mut new_speak_on_space = speak_on_space;
-            let hover_zoom_prev = self.hover_zoom;
-            let mut new_hover_zoom = hover_zoom_prev;
-            let theme_prev = self.theme;
-            let mut new_theme = theme_prev;
-            let mut new_ui_scale = ui_scale;
-            let ui_language_setting_prev = self.ui_language_setting.clone();
-            let mut new_ui_language_setting = ui_language_setting_prev.clone();
-            let mut open_userdict = false;
-            let mut selected_voice: Option<String> = None;
-            let voice_list = tts::available_voices();
-            let mut switch_to_language: Option<String> = None;
-            let current_lang_code = self.language.code().to_string();
-            let current_model_size = load_settings().model_size;
-            let current_performance_level =
-                performance_level_from_settings(quality, &current_model_size, &current_lang_code);
-            let mut new_performance_level = current_performance_level;
-            let mut new_model_size = current_model_size.clone();
-            let lang_for_settings = self.ui_language.clone();
-            let settings_copy = ui_copy_for(lang_for_settings.code());
-
-            // Capture the active theme so the settings viewport can match it.
-            // Both viewports share the same egui::Context, so calling
-            // set_visuals here would clobber the visuals the main popup
-            // already set this frame and corrupt its text rendering until
-            // settings closes (only visible in dark theme since other themes
-            // already use Visuals::light() in the main popup).
-            let main_is_dark = self.theme == 3;
-            ctx.show_viewport_immediate(
-                egui::ViewportId::from_hash_of("settings_window"),
-                spell_viewport_builder()
-                    .with_title(lang_for_settings.ui_settings())
-                    .with_inner_size([500.0, 600.0])
-                    .with_decorations(true)
-                    // Match the main popup's WS_EX_TOPMOST so the Settings
-                    // window is in the same topmost tier — focus determines
-                    // z-order, and Settings just got the click so it lands
-                    // above the popup. If Settings was Normal-level, the
-                    // popup's WS_EX_TOPMOST kept it permanently above
-                    // Settings regardless of focus.
-                    .with_always_on_top(),
-                |vp_ctx, _class| {
-                    vp_ctx.set_visuals(if main_is_dark {
-                        egui::Visuals::dark()
-                    } else {
-                        egui::Visuals::light()
-                    });
-
-                    if vp_ctx.input(|i| i.viewport().close_requested()) {
-                        do_close = true;
-                    }
-
-                    // Settings panel follows the active theme — bg + text from
-                    // the same Theme struct the main popup uses, so cream
-                    // theme → cream settings, sea-blue → sea-blue, etc. Dark
-                    // mode also needs Visuals::dark() (set above) so default
-                    // egui chrome (separators, scrollbars) doesn't blend
-                    // into the bg.
-                    let settings_theme = theme_for(theme_prev);
-                    let panel_bg = settings_theme.bg;
-                    let label_color = settings_theme.text;
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::new().fill(panel_bg).inner_margin(24.0))
-                        .show(vp_ctx, |ui| {
-                            let heading = 22.0_f32 * s;
-                            let body = 18.0_f32 * s;
-                            let active_color = egui::Color32::from_rgb(0, 100, 180);
-                            let on_color = egui::Color32::from_rgb(0, 130, 60);
-                            let off_color = egui::Color32::from_rgb(140, 140, 140);
-
-                            // Tab row
-                            let mut settings_tab = self.settings_tab;
-                            ui.horizontal(|ui| {
-                                let tabs = [
-                                    (0u8, settings_copy.settings_tab_writing()),
-                                    (1u8, settings_copy.settings_tab_speech()),
-                                    (2u8, settings_copy.settings_tab_display()),
-                                    (3u8, settings_copy.settings_tab_language()),
-                                ];
-                                for (idx, label) in tabs.iter() {
-                                    if ui.selectable_label(
-                                        settings_tab == *idx,
-                                        egui::RichText::new(*label).size(body).strong(),
-                                    ).clicked() {
-                                        settings_tab = *idx;
-                                    }
-                                }
-                            });
-                            self.settings_tab = settings_tab;
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.add_space(14.0);
-
-                            egui::ScrollArea::vertical().show(ui, |ui| {
-                            // ============ Tab 0: Skriving (writing) ============
-                            if settings_tab == 0 {
-                            // -- Quality --
-                            ui.label(egui::RichText::new(lang_for_settings.ui_quality()).size(heading).strong().color(label_color));
-                            ui.add_space(6.0);
-                            {
-                                let quality_label =
-                                    performance_level_label_for_ui(settings_copy, new_performance_level);
-                                let mut selected =
-                                    performance_index_from_level(&current_lang_code, new_performance_level);
-                                egui::ComboBox::from_id_salt("settings_performance_combo")
-                                    .selected_text(egui::RichText::new(quality_label).size(body))
-                                    .width(260.0)
-                                    .show_index(ui, &mut selected, performance_level_count(&current_lang_code), |i| {
-                                        let level = performance_level_for_index(&current_lang_code, i);
-                                        performance_level_label_for_ui(settings_copy, level).to_string()
-                                    });
-                                new_performance_level =
-                                    performance_level_for_index(&current_lang_code, selected);
-                                let mapped = performance_settings_for_level(new_performance_level, &current_lang_code);
-                                new_quality = mapped.0;
-                                new_model_size = mapped.1;
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(performance_level_description_for_ui(
-                                        settings_copy,
-                                        new_performance_level,
-                                    ))
-                                    .size(13.0 * s)
-                                    .color(off_color),
-                                );
-                            }
-
-                            ui.add_space(16.0);
-                            ui.separator();
-                            ui.add_space(12.0);
-
-                            // -- User dictionary --
-                            ui.label(egui::RichText::new(lang_for_settings.ui_user_dict()).size(heading).strong().color(label_color));
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(settings_copy.words_count(dict_count)).size(body).color(active_color));
-                                if ui.add(egui::Button::new(
-                                    egui::RichText::new(lang_for_settings.ui_edit()).size(body)
-                                )).clicked() {
-                                    open_userdict = true;
-                                }
-                            });
-                            } // end Skriving tab
-
-                            // ============ Tab 1: Tale (speech) ============
-                            if settings_tab == 1 {
-                            // -- Speech recognition --
-                            ui.label(egui::RichText::new(lang_for_settings.ui_speech_recognition()).size(heading).strong().color(label_color));
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                if ui.selectable_label(
-                                    new_whisper_mode == 0,
-                                    egui::RichText::new(lang_for_settings.ui_stt_fast_model()).size(body),
-                                ).clicked() {
-                                    new_whisper_mode = 0;
-                                }
-                                ui.add_space(6.0);
-                                if ui.selectable_label(
-                                    new_whisper_mode == 1,
-                                    egui::RichText::new(lang_for_settings.ui_stt_best_model()).size(body),
-                                ).clicked() {
-                                    new_whisper_mode = 1;
-                                }
-                                // Cloud STT — only offered when a proxy URL is
-                                // configured (stt_cloud_url in settings.json).
-                                // Intended for slow machines: local base model
-                                // streams live text, our server does the final
-                                // pass (it holds the Google credentials — no
-                                // tokens on pupil machines).
-                                if stt_cloud_available {
-                                    ui.add_space(6.0);
-                                    if ui.selectable_label(
-                                        new_whisper_mode == 2,
-                                        egui::RichText::new("Sky (server)").size(body),
-                                    ).clicked() {
-                                        new_whisper_mode = 2;
-                                    }
-                                }
-                            });
-
-                            ui.add_space(16.0);
-                            ui.separator();
-                            ui.add_space(12.0);
-
-                            // -- Voice --
-                            ui.label(egui::RichText::new(lang_for_settings.ui_voice()).size(heading).strong().color(label_color));
-                            ui.add_space(6.0);
-                            let current = tts::current_voice();
-                            let piper_root = tts::piper_data_root();
-                            let (piper_voices, system_voices): (Vec<_>, Vec<_>) =
-                                voice_list
-                                    .iter()
-                                    .filter(|v| tts::voice_matches_language(&v.name, &current_lang_code))
-                                    .partition(|v| v.name.starts_with("piper:"));
-
-                            if !piper_voices.is_empty() {
-                                ui.label(egui::RichText::new("Piper").size(13.0).color(off_color));
-                                for voice in &piper_voices {
-                                    let ready = tts::piper_engine::voice_assets_exist(&piper_root, &voice.name);
-                                    let is_selected = voice.name == current;
-                                    let mut label = voice.name.clone();
-                                    if !ready {
-                                        label.push_str("  - ");
-                                        label.push_str(settings_copy.not_downloaded());
-                                    }
-                                    let resp = ui.selectable_label(
-                                        is_selected,
-                                        egui::RichText::new(&label).size(body),
-                                    );
-                                    if resp.clicked() && ready {
-                                        selected_voice = Some(voice.name.clone());
-                                    }
-                                }
-                                ui.add_space(6.0);
-                            }
-
-                            if !system_voices.is_empty() {
-                                ui.label(egui::RichText::new("System").size(13.0).color(off_color));
-                                for voice in &system_voices {
-                                    let is_selected = voice.name == current;
-                                    if ui.selectable_label(
-                                        is_selected,
-                                        egui::RichText::new(&voice.name).size(body),
-                                    ).clicked() {
-                                        selected_voice = Some(voice.name.clone());
-                                    }
-                                }
-                            }
-
-                            if voice_list.is_empty() {
-                                ui.label(egui::RichText::new(lang_for_settings.ui_no_voices_found()).size(body).color(off_color));
-                            }
-
-                            ui.add_space(16.0);
-                            ui.separator();
-                            ui.add_space(12.0);
-
-                            // -- Speak on space --
-                            ui.label(egui::RichText::new(lang_for_settings.ui_read_words_aloud()).size(heading).strong().color(label_color));
-                            ui.add_space(6.0);
-                            {
-                                let label = if new_speak_on_space {
-                                    lang_for_settings.ui_speak_on_space_on()
-                                } else {
-                                    lang_for_settings.ui_speak_on_space_off()
-                                };
-                                ui.add(egui::Checkbox::new(
-                                    &mut new_speak_on_space,
-                                    egui::RichText::new(label).size(body),
-                                ));
-                            }
-                            } // end Tale tab
-
-                            // ============ Tab 2: Visning (display) ============
-                            if settings_tab == 2 {
-                            // -- Color theme --
-                            ui.label(egui::RichText::new(settings_copy.color_theme()).size(heading).strong().color(label_color));
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                let themes = [
-                                    (0u8, settings_copy.theme_label(0)),
-                                    (1u8, settings_copy.theme_label(1)),
-                                    (2u8, settings_copy.theme_label(2)),
-                                    (3u8, settings_copy.theme_label(3)),
-                                ];
-                                for (idx, label) in themes.iter() {
-                                    let tc = theme_for(*idx);
-                                    // Show a little swatch so the user sees the theme bg.
-                                    let resp = ui.selectable_label(
-                                        new_theme == *idx,
-                                        egui::RichText::new(*label).size(body).color(tc.text).background_color(tc.bg),
-                                    );
-                                    if resp.clicked() {
-                                        new_theme = *idx;
-                                    }
-                                }
-                            });
-
-                            ui.add_space(16.0);
-                            ui.separator();
-                            ui.add_space(12.0);
-
-                            // -- Hover zoom (large-font preview on hover) --
-                            ui.label(egui::RichText::new(settings_copy.hover_zoom()).size(heading).strong().color(label_color));
-                            ui.add_space(6.0);
-                            {
-                                let label = if new_hover_zoom {
-                                    settings_copy.hover_zoom_on()
-                                } else {
-                                    settings_copy.hover_zoom_off()
-                                };
-                                ui.add(egui::Checkbox::new(
-                                    &mut new_hover_zoom,
-                                    egui::RichText::new(label).size(body),
-                                ));
-                            }
-
-                            ui.add_space(16.0);
-                            ui.separator();
-                            ui.add_space(12.0);
-
-                            // -- UI scale --
-                            ui.label(egui::RichText::new(lang_for_settings.ui_size()).size(heading).strong().color(label_color));
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                let minus = ui.add(egui::Button::new(egui::RichText::new("  −  ").size(body)));
-                                minus.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, settings_copy.decrease_size()));
-                                if minus.clicked() {
-                                    new_ui_scale = (new_ui_scale - 0.1).max(0.5);
-                                }
-                                ui.label(egui::RichText::new(format!("{:.0}%", new_ui_scale * 100.0)).size(body)
-                                    .color(active_color));
-                                let plus = ui.add(egui::Button::new(egui::RichText::new("  +  ").size(body)));
-                                plus.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, settings_copy.increase_size()));
-                                if plus.clicked() {
-                                    new_ui_scale = (new_ui_scale + 0.1).min(2.5);
-                                }
-                            });
-                            } // end Visning tab
-
-                            // ============ Tab 3: Språk (language) ============
-                            if settings_tab == 3 {
-                            ui.label(egui::RichText::new(settings_copy.app_language()).size(heading).strong().color(label_color));
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new(settings_copy.app_language_help())
-                                    .size(13.0 * s)
-                                    .color(off_color),
-                            );
-                            ui.add_space(8.0);
-                            {
-                                let selected_text = if new_ui_language_setting == "auto" {
-                                    format!(
-                                        "{} ({})",
-                                        settings_copy.same_as_writing_language(),
-                                        language_display_name(&current_lang_code)
-                                    )
-                                } else {
-                                    language_display_name(&new_ui_language_setting).to_string()
-                                };
-                                egui::ComboBox::from_id_salt("settings_ui_language_combo")
-                                    .selected_text(egui::RichText::new(selected_text).size(body))
-                                    .width(300.0)
-                                    .show_ui(ui, |ui| {
-                                        for opt in INTERFACE_LANGUAGES {
-                                            let label = match opt.code {
-                                                Some(code) => language_display_name(code).to_string(),
-                                                None => format!(
-                                                    "{} ({})",
-                                                    settings_copy.same_as_writing_language(),
-                                                    language_display_name(&current_lang_code)
-                                                ),
-                                            };
-                                            ui.selectable_value(
-                                                &mut new_ui_language_setting,
-                                                opt.setting.to_string(),
-                                                egui::RichText::new(label).size(body),
-                                            );
-                                        }
-                                    });
-                            }
-
-                            ui.add_space(16.0);
-                            ui.separator();
-                            ui.add_space(12.0);
-
-                            ui.label(egui::RichText::new(settings_copy.writing_language()).size(heading).strong().color(label_color));
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new(settings_copy.writing_language_help())
-                                    .size(13.0 * s)
-                                    .color(off_color),
-                            );
-                            ui.add_space(8.0);
-
-                            for lang in AVAILABLE_LANGUAGES {
-                                let is_active = lang.code == current_lang_code;
-                                let is_cached = downloader::language_cached(lang.code, &new_model_size);
-
-                                ui.horizontal(|ui| {
-                                    // Flag + name
-                                    paint_lang_flag(ui, lang.code, 18.0);
-                                    ui.add_space(6.0);
-                                    let color = if is_active {
-                                        on_color
-                                    } else if is_cached {
-                                        active_color
-                                    } else {
-                                        off_color
-                                    };
-                                    ui.label(egui::RichText::new(lang.name).size(body).color(color));
-
-                                    ui.add_space(8.0);
-
-                                    if is_active {
-                                        ui.label(egui::RichText::new(settings_copy.active()).size(14.0 * s).color(on_color));
-                                    } else if is_cached {
-                                        // Already downloaded — offer to activate
-                                        if ui.add(egui::Button::new(
-                                            egui::RichText::new(settings_copy.activate()).size(15.0 * s)
-                                        )).clicked() {
-                                            switch_to_language = Some(lang.code.to_string());
-                                        }
-                                    } else {
-                                        // Not downloaded — offer to download + activate
-                                        if ui.add(egui::Button::new(
-                                            egui::RichText::new(settings_copy.download()).size(15.0 * s)
-                                        )).clicked() {
-                                            switch_to_language = Some(lang.code.to_string());
-                                        }
-                                    }
-                                });
-                                ui.add_space(4.0);
-                            }
-                            } // end Språk tab
-
-                            // Load errors (if any) — shown on every tab
-                            if !load_errors.is_empty() {
-                                ui.add_space(16.0);
-                                ui.separator();
-                                ui.add_space(12.0);
-                                for err in &load_errors {
-                                    let err_text = settings_error_text(err, settings_copy);
-                                    ui.label(egui::RichText::new(err_text).size(16.0 * s)
-                                        .color(egui::Color32::from_rgb(200, 50, 50)));
-                                }
-                            }
-
-                            ui.add_space(12.0);
-                            ui.label(egui::RichText::new(format!("{}: {}", settings_copy.bridge(), bridge_name))
-                                .size(14.0 * s).color(off_color));
-
-                            // ── Version + auto-update banner ───────────────
-                            // The displayed version prefers Velopack's
-                            // current_version (the *installed* version Velopack
-                            // tracks); falls back to CARGO_PKG_VERSION for
-                            // dev runs / non-Velopack DMGs.
-                            ui.add_space(6.0);
-                            let version_str = self.update_service
-                                .current_version()
-                                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-                            ui.label(
-                                egui::RichText::new(format!("Spell {} — Cognio AS", version_str))
-                                    .size(14.0 * s)
-                                    .color(off_color),
-                            );
-
-                            // Banner (only when there's something to surface).
-                            // Status::NotInstalled is the only state we hide
-                            // entirely — everything else is informative.
-                            match self.update_service.status() {
-                                crate::updates::Status::NotInstalled
-                                | crate::updates::Status::Idle => {}
-                                crate::updates::Status::Checking => {
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.label(egui::RichText::new(settings_copy.checking_updates())
-                                            .size(13.0 * s).color(off_color));
-                                    });
-                                }
-                                crate::updates::Status::UpToDate => {
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(egui::RichText::new(settings_copy.up_to_date())
-                                            .size(13.0 * s).color(on_color));
-                                        if ui.button(
-                                            egui::RichText::new(settings_copy.check_for_updates())
-                                                .size(12.0 * s),
-                                        ).clicked() {
-                                            self.update_service.check_now();
-                                        }
-                                    });
-                                }
-                                crate::updates::Status::Available { version } => {
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(settings_copy.update_available(&version))
-                                                .size(14.0 * s).strong().color(active_color),
-                                        );
-                                        if ui.button(
-                                            egui::RichText::new(settings_copy.download_and_restart())
-                                                .size(13.0 * s),
-                                        ).clicked() {
-                                            self.update_service.download_and_restart();
-                                        }
-                                    });
-                                }
-                                crate::updates::Status::Downloading => {
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.label(egui::RichText::new(settings_copy.downloading_update())
-                                            .size(13.0 * s).color(off_color));
-                                    });
-                                }
-                                crate::updates::Status::Ready => {
-                                    ui.add_space(4.0);
-                                    ui.label(egui::RichText::new(settings_copy.update_ready())
-                                        .size(13.0 * s).color(on_color));
-                                }
-                                crate::updates::Status::Error { message } => {
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(settings_copy.update_check_failed())
-                                                .size(13.0 * s).color(off_color),
-                                        ).on_hover_text(message);
-                                        if ui.button(
-                                            egui::RichText::new(settings_copy.try_again()).size(12.0 * s),
-                                        ).clicked() {
-                                            self.update_service.check_now();
-                                        }
-                                    });
-                                }
-                            }
-                            }); // end ScrollArea
-                        });
-                },
-            );
-
-            // Apply changes back
-            if new_quality != self.quality {
-                self.quality = new_quality;
-                self.debounce_ms = if self.quality == 0 { 100 } else { 150 };
-                log!("Quality changed to {}", self.quality);
-            }
-            if new_whisper_mode != self.whisper_mode {
-                self.whisper_mode = new_whisper_mode;
-                self.whisper_engine = None;
-                self.whisper_streaming = None;
-                log!("Whisper mode changed to {}", self.whisper_mode);
-            }
-            if new_speak_on_space != self.speak_on_space {
-                self.speak_on_space = new_speak_on_space;
-                log!("Speak on space: {}", self.speak_on_space);
-            }
-            if new_hover_zoom != self.hover_zoom {
-                self.hover_zoom = new_hover_zoom;
-                log!("Hover zoom: {}", self.hover_zoom);
-            }
-            if new_theme != self.theme {
-                self.theme = new_theme;
-                log!("Theme: {}", self.theme);
-            }
-            new_ui_language_setting = normalize_ui_language_setting(&new_ui_language_setting);
-            if new_ui_language_setting != self.ui_language_setting {
-                self.ui_language_setting = new_ui_language_setting.clone();
-                self.ui_language = resolve_ui_language_bundle(&self.ui_language_setting, &*self.language);
-                log!("UI language changed to {}", self.ui_language.code());
-            }
-            if (new_ui_scale - self.ui_scale).abs() > 0.01 {
-                self.ui_scale = new_ui_scale;
-            }
-            let model_size_changed = new_model_size != current_model_size;
-            if let Some(ref voice) = selected_voice {
-                tts::set_voice(voice);
-                tts::speak_word(&tts::available_voices().iter()
-                    .find(|v| v.name == *voice)
-                    .map(|v| v.sample_text.clone())
-                    .unwrap_or_else(|| voice.clone()));
-                save_settings(&UserSettings {
-                    quality: self.quality,
-                    whisper_mode: self.whisper_mode,
-                    speak_on_space: self.speak_on_space,
-                    ui_scale: self.ui_scale,
-                    voice: voice.clone(),
-                    language: self.language.code().to_string(),
-                    ui_language: self.ui_language_setting.clone(),
-                    hover_zoom: self.hover_zoom,
-                    theme: self.theme,
-                    model_size: new_model_size.clone(),
-                    // Preserve any fields not explicitly set above (e.g.
-                    // word_addin_wizard_dismissed) by loading current values.
-                    ..load_settings()
-                });
-            }
-            if open_userdict {
-                self.show_userdict_window = true;
-            }
-            // Save to disk whenever any setting changed
-            if new_quality != quality || new_whisper_mode != whisper_mode
-                || new_speak_on_space != speak_on_space
-                || new_hover_zoom != hover_zoom_prev
-                || new_theme != theme_prev
-                || new_ui_language_setting != ui_language_setting_prev
-                || model_size_changed
-                || (new_ui_scale - ui_scale).abs() > 0.01
-            {
-                save_settings(&UserSettings {
-                    quality: self.quality,
-                    whisper_mode: self.whisper_mode,
-                    speak_on_space: self.speak_on_space,
-                    ui_scale: self.ui_scale,
-                    voice: tts::current_voice(),
-                    language: self.language.code().to_string(),
-                    ui_language: self.ui_language_setting.clone(),
-                    hover_zoom: self.hover_zoom,
-                    theme: self.theme,
-                    model_size: new_model_size.clone(),
-                    ..load_settings()
-                });
-            }
-            if let Some(new_lang) = switch_to_language {
-                // Save the new language and restart — download happens on startup
-                save_settings(&UserSettings {
-                    quality: self.quality,
-                    whisper_mode: self.whisper_mode,
-                    speak_on_space: self.speak_on_space,
-                    ui_scale: self.ui_scale,
-                    voice: tts::current_voice(),
-                    language: new_lang.clone(),
-                    ui_language: self.ui_language_setting.clone(),
-                    hover_zoom: self.hover_zoom,
-                    theme: self.theme,
-                    model_size: new_model_size.clone(),
-                    ..load_settings()
-                });
-                // Restart the process with the new language
-                let exe = std::env::current_exe().unwrap();
-                let mut cmd = std::process::Command::new(exe);
-                cmd.arg("--language").arg(&new_lang);
-                let _ = cmd.spawn();
-                std::process::exit(0);
-            }
-            if model_size_changed {
-                // Restart after performance changes that switch the local
-                // downloaded asset. Startup will fetch anything missing before
-                // the GUI comes back.
-                let exe = std::env::current_exe().unwrap();
-                let mut cmd = std::process::Command::new(exe);
-                cmd.arg("--language").arg(self.language.code());
-                let _ = cmd.spawn();
-                std::process::exit(0);
-            }
-            if do_close {
-                self.show_settings_window = false;
-            }
-        }
+        self.render_settings_window(ctx);
 
         // User dictionary editor window (separate OS window)
         if self.show_userdict_window {
@@ -14756,6 +14273,681 @@ const INTERFACE_LANGUAGES: &[InterfaceLanguageOption] = &[
     InterfaceLanguageOption { setting: "en", code: Some("en") },
 ];
 
+impl ContextApp {
+    fn render_settings_window(&mut self, ctx: &egui::Context) {
+        let s = self.ui_scale;
+        // Settings window (separate OS window, dyslexia-friendly large fonts)
+        if self.show_settings_window {
+            let mut do_close = false;
+            let quality = self.quality;
+            let grammar_completion = self.grammar_completion;
+            let whisper_mode = self.whisper_mode;
+            let speak_on_space = self.speak_on_space;
+            let ui_scale = self.ui_scale;
+            let dict_count = self.user_dict.as_ref().map_or(0, |ud| ud.list_words().len());
+            let bridge_name = self.manager.active_bridge_name().to_string();
+            let load_errors: Vec<String> = self.load_errors.clone();
+
+            let mut new_quality = quality;
+            let mut new_whisper_mode = whisper_mode;
+            // "Sky (server)" is offered when the S3-distributed config (or a
+            // local settings.json override) provides a cloud endpoint.
+            let stt_cloud_available = load_stt_cloud_config().is_configured();
+            let mut new_speak_on_space = speak_on_space;
+            let hover_zoom_prev = self.hover_zoom;
+            let mut new_hover_zoom = hover_zoom_prev;
+            let theme_prev = self.theme;
+            let mut new_theme = theme_prev;
+            let mut new_ui_scale = ui_scale;
+            let ui_language_setting_prev = self.ui_language_setting.clone();
+            let mut new_ui_language_setting = ui_language_setting_prev.clone();
+            let mut open_userdict = false;
+            let mut selected_voice: Option<String> = None;
+            let voice_list = tts::available_voices();
+            let mut switch_to_language: Option<String> = None;
+            let current_lang_code = self.language.code().to_string();
+            let current_model_size = load_settings().model_size;
+            let current_performance_level =
+                performance_level_from_settings(quality, &current_model_size, &current_lang_code);
+            let mut new_performance_level = current_performance_level;
+            let mut new_model_size = current_model_size.clone();
+            let lang_for_settings = self.ui_language.clone();
+            let settings_copy = ui_copy_for(lang_for_settings.code());
+
+            // Capture the active theme so the settings viewport can match it.
+            // Both viewports share the same egui::Context, so calling
+            // set_visuals here would clobber the visuals the main popup
+            // already set this frame and corrupt its text rendering until
+            // settings closes (only visible in dark theme since other themes
+            // already use Visuals::light() in the main popup).
+            let main_is_dark = self.theme == 3;
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("settings_window"),
+                spell_viewport_builder()
+                    .with_title(lang_for_settings.ui_settings())
+                    .with_inner_size([500.0, 600.0])
+                    .with_decorations(true)
+                    // Match the main popup's WS_EX_TOPMOST so the Settings
+                    // window is in the same topmost tier — focus determines
+                    // z-order, and Settings just got the click so it lands
+                    // above the popup. If Settings was Normal-level, the
+                    // popup's WS_EX_TOPMOST kept it permanently above
+                    // Settings regardless of focus.
+                    .with_always_on_top(),
+                |vp_ctx, _class| {
+                    vp_ctx.set_visuals(if main_is_dark {
+                        egui::Visuals::dark()
+                    } else {
+                        egui::Visuals::light()
+                    });
+
+                    if vp_ctx.input(|i| i.viewport().close_requested()) {
+                        do_close = true;
+                    }
+
+                    // Settings panel follows the active theme — bg + text from
+                    // the same Theme struct the main popup uses, so cream
+                    // theme → cream settings, sea-blue → sea-blue, etc. Dark
+                    // mode also needs Visuals::dark() (set above) so default
+                    // egui chrome (separators, scrollbars) doesn't blend
+                    // into the bg.
+                    let settings_theme = theme_for(theme_prev);
+                    let panel_bg = settings_theme.bg;
+                    let label_color = settings_theme.text;
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(panel_bg).inner_margin(24.0))
+                        .show(vp_ctx, |ui| {
+                            let heading = 22.0_f32 * s;
+                            let body = 18.0_f32 * s;
+                            let active_color = egui::Color32::from_rgb(0, 100, 180);
+                            let on_color = egui::Color32::from_rgb(0, 130, 60);
+                            let off_color = egui::Color32::from_rgb(140, 140, 140);
+
+                            // Tab row
+                            let mut settings_tab = self.settings_tab;
+                            ui.horizontal(|ui| {
+                                let tabs = [
+                                    (0u8, settings_copy.settings_tab_writing()),
+                                    (1u8, settings_copy.settings_tab_speech()),
+                                    (2u8, settings_copy.settings_tab_display()),
+                                    (3u8, settings_copy.settings_tab_language()),
+                                ];
+                                ui.spacing_mut().item_spacing.x = 6.0 * s;
+                                ui.spacing_mut().button_padding = egui::vec2(14.0 * s, 4.0 * s);
+                                for (idx, label) in tabs.iter() {
+                                    // Pill tabs: the active one is filled, the
+                                    // others are outlined, so all read as tabs.
+                                    let selected = settings_tab == *idx;
+                                    let text = egui::RichText::new(*label).size(body * 0.85).strong()
+                                        .color(if selected { egui::Color32::WHITE } else { active_color });
+                                    let btn = egui::Button::new(text)
+                                        .fill(if selected { active_color } else { egui::Color32::TRANSPARENT })
+                                        .stroke(egui::Stroke::new(1.0, active_color))
+                                        .corner_radius(14.0)
+                                        .min_size(egui::vec2(0.0, 30.0 * s));
+                                    if ui.add(btn).activation_clicked() {
+                                        settings_tab = *idx;
+                                    }
+                                }
+                            });
+                            self.settings_tab = settings_tab;
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.add_space(14.0);
+
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                            // ============ Tab 0: Skriving (writing) ============
+                            if settings_tab == 0 {
+                            // -- Quality --
+                            ui.label(egui::RichText::new(lang_for_settings.ui_quality()).size(heading).strong().color(label_color));
+                            ui.add_space(6.0);
+                            {
+                                let quality_label =
+                                    performance_level_label_for_ui(settings_copy, new_performance_level);
+                                let mut selected =
+                                    performance_index_from_level(&current_lang_code, new_performance_level);
+                                egui::ComboBox::from_id_salt("settings_performance_combo")
+                                    .selected_text(egui::RichText::new(quality_label).size(body))
+                                    .width(260.0)
+                                    .show_index(ui, &mut selected, performance_level_count(&current_lang_code), |i| {
+                                        let level = performance_level_for_index(&current_lang_code, i);
+                                        performance_level_label_for_ui(settings_copy, level).to_string()
+                                    });
+                                new_performance_level =
+                                    performance_level_for_index(&current_lang_code, selected);
+                                let mapped = performance_settings_for_level(new_performance_level, &current_lang_code);
+                                new_quality = mapped.0;
+                                new_model_size = mapped.1;
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(performance_level_description_for_ui(
+                                        settings_copy,
+                                        new_performance_level,
+                                    ))
+                                    .size(13.0 * s)
+                                    .color(off_color),
+                                );
+                            }
+
+                            ui.add_space(16.0);
+                            ui.separator();
+                            ui.add_space(12.0);
+
+                            // -- User dictionary --
+                            ui.label(egui::RichText::new(lang_for_settings.ui_user_dict()).size(heading).strong().color(label_color));
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                // Plain text (not link-blue) plus a normal-sized button,
+                                // matching the other buttons in Settings.
+                                ui.label(egui::RichText::new(settings_copy.words_count(dict_count)).size(body * 0.85).color(label_color));
+                                ui.add_space(8.0);
+                                if ui.add(egui::Button::new(
+                                    egui::RichText::new(lang_for_settings.ui_edit()).size(15.0 * s)
+                                ).min_size(egui::vec2(0.0, 28.0 * s))).activation_clicked() {
+                                    open_userdict = true;
+                                }
+                            });
+                            } // end Skriving tab
+
+                            // ============ Tab 1: Tale (speech) ============
+                            if settings_tab == 1 {
+                            // -- Speech recognition --
+                            ui.label(egui::RichText::new(lang_for_settings.ui_speech_recognition()).size(heading).strong().color(label_color));
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if ui.selectable_label(
+                                    new_whisper_mode == 0,
+                                    egui::RichText::new(lang_for_settings.ui_stt_fast_model()).size(body),
+                                ).activation_clicked() {
+                                    new_whisper_mode = 0;
+                                }
+                                ui.add_space(6.0);
+                                if ui.selectable_label(
+                                    new_whisper_mode == 1,
+                                    egui::RichText::new(lang_for_settings.ui_stt_best_model()).size(body),
+                                ).activation_clicked() {
+                                    new_whisper_mode = 1;
+                                }
+                                // Cloud STT — only offered when a proxy URL is
+                                // configured (stt_cloud_url in settings.json).
+                                // Intended for slow machines: local base model
+                                // streams live text, our server does the final
+                                // pass (it holds the Google credentials — no
+                                // tokens on pupil machines).
+                                if stt_cloud_available {
+                                    ui.add_space(6.0);
+                                    if ui.selectable_label(
+                                        new_whisper_mode == 2,
+                                        egui::RichText::new("Sky (server)").size(body),
+                                    ).activation_clicked() {
+                                        new_whisper_mode = 2;
+                                    }
+                                }
+                            });
+
+                            ui.add_space(16.0);
+                            ui.separator();
+                            ui.add_space(12.0);
+
+                            // -- Voice --
+                            ui.label(egui::RichText::new(lang_for_settings.ui_voice()).size(heading).strong().color(label_color));
+                            ui.add_space(6.0);
+                            let current = tts::current_voice();
+                            let piper_root = tts::piper_data_root();
+                            let (piper_voices, system_voices): (Vec<_>, Vec<_>) =
+                                voice_list
+                                    .iter()
+                                    .filter(|v| tts::voice_matches_language(&v.name, &current_lang_code))
+                                    .partition(|v| v.name.starts_with("piper:"));
+
+                            if !piper_voices.is_empty() {
+                                ui.label(egui::RichText::new("Piper").size(13.0).color(off_color));
+                                for voice in &piper_voices {
+                                    let ready = tts::piper_engine::voice_assets_exist(&piper_root, &voice.name);
+                                    let is_selected = voice.name == current;
+                                    let mut label = voice.name.clone();
+                                    if !ready {
+                                        label.push_str("  - ");
+                                        label.push_str(settings_copy.not_downloaded());
+                                    }
+                                    let resp = ui.selectable_label(
+                                        is_selected,
+                                        egui::RichText::new(&label).size(body),
+                                    );
+                                    if resp.activation_clicked() && ready {
+                                        selected_voice = Some(voice.name.clone());
+                                    }
+                                }
+                                ui.add_space(6.0);
+                            }
+
+                            if !system_voices.is_empty() {
+                                ui.label(egui::RichText::new("System").size(13.0).color(off_color));
+                                for voice in &system_voices {
+                                    let is_selected = voice.name == current;
+                                    if ui.selectable_label(
+                                        is_selected,
+                                        egui::RichText::new(&voice.name).size(body),
+                                    ).activation_clicked() {
+                                        selected_voice = Some(voice.name.clone());
+                                    }
+                                }
+                            }
+
+                            if voice_list.is_empty() {
+                                ui.label(egui::RichText::new(lang_for_settings.ui_no_voices_found()).size(body).color(off_color));
+                            }
+
+                            ui.add_space(16.0);
+                            ui.separator();
+                            ui.add_space(12.0);
+
+                            // -- Speak on space --
+                            ui.label(egui::RichText::new(lang_for_settings.ui_read_words_aloud()).size(heading).strong().color(label_color));
+                            ui.add_space(6.0);
+                            {
+                                let label = if new_speak_on_space {
+                                    lang_for_settings.ui_speak_on_space_on()
+                                } else {
+                                    lang_for_settings.ui_speak_on_space_off()
+                                };
+                                ui.add(egui::Checkbox::new(
+                                    &mut new_speak_on_space,
+                                    egui::RichText::new(label).size(body),
+                                ));
+                            }
+                            } // end Tale tab
+
+                            // ============ Tab 2: Visning (display) ============
+                            if settings_tab == 2 {
+                            // -- Color theme --
+                            ui.label(egui::RichText::new(settings_copy.color_theme()).size(heading).strong().color(label_color));
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let themes = [
+                                    (0u8, settings_copy.theme_label(0)),
+                                    (1u8, settings_copy.theme_label(1)),
+                                    (2u8, settings_copy.theme_label(2)),
+                                    (3u8, settings_copy.theme_label(3)),
+                                ];
+                                for (idx, label) in themes.iter() {
+                                    let tc = theme_for(*idx);
+                                    // Show a little swatch so the user sees the theme bg.
+                                    let resp = ui.selectable_label(
+                                        new_theme == *idx,
+                                        egui::RichText::new(*label).size(body).color(tc.text).background_color(tc.bg),
+                                    );
+                                    if resp.activation_clicked() {
+                                        new_theme = *idx;
+                                    }
+                                }
+                            });
+
+                            ui.add_space(16.0);
+                            ui.separator();
+                            ui.add_space(12.0);
+
+                            // -- Hover zoom (large-font preview on hover) --
+                            ui.label(egui::RichText::new(settings_copy.hover_zoom()).size(heading).strong().color(label_color));
+                            ui.add_space(6.0);
+                            {
+                                let label = if new_hover_zoom {
+                                    settings_copy.hover_zoom_on()
+                                } else {
+                                    settings_copy.hover_zoom_off()
+                                };
+                                ui.add(egui::Checkbox::new(
+                                    &mut new_hover_zoom,
+                                    egui::RichText::new(label).size(body),
+                                ));
+                            }
+
+                            ui.add_space(16.0);
+                            ui.separator();
+                            ui.add_space(12.0);
+
+                            // -- UI scale --
+                            ui.label(egui::RichText::new(lang_for_settings.ui_size()).size(heading).strong().color(label_color));
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                let minus = ui.add(egui::Button::new(egui::RichText::new("  −  ").size(body)));
+                                minus.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, settings_copy.decrease_size()));
+                                if minus.activation_clicked() {
+                                    new_ui_scale = (new_ui_scale - 0.1).max(0.5);
+                                }
+                                ui.label(egui::RichText::new(format!("{:.0}%", new_ui_scale * 100.0)).size(body)
+                                    .color(active_color));
+                                let plus = ui.add(egui::Button::new(egui::RichText::new("  +  ").size(body)));
+                                plus.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, settings_copy.increase_size()));
+                                if plus.activation_clicked() {
+                                    new_ui_scale = (new_ui_scale + 0.1).min(2.5);
+                                }
+                            });
+                            } // end Visning tab
+
+                            // ============ Tab 3: Språk (language) ============
+                            if settings_tab == 3 {
+                            ui.label(egui::RichText::new(settings_copy.app_language()).size(heading).strong().color(label_color));
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(settings_copy.app_language_help())
+                                    .size(13.0 * s)
+                                    .color(off_color),
+                            );
+                            ui.add_space(8.0);
+                            {
+                                let selected_text = if new_ui_language_setting == "auto" {
+                                    format!(
+                                        "{} ({})",
+                                        settings_copy.same_as_writing_language(),
+                                        language_display_name(&current_lang_code)
+                                    )
+                                } else {
+                                    language_display_name(&new_ui_language_setting).to_string()
+                                };
+                                egui::ComboBox::from_id_salt("settings_ui_language_combo")
+                                    .selected_text(egui::RichText::new(selected_text).size(body))
+                                    .width(300.0)
+                                    .show_ui(ui, |ui| {
+                                        for opt in INTERFACE_LANGUAGES {
+                                            let label = match opt.code {
+                                                Some(code) => language_display_name(code).to_string(),
+                                                None => format!(
+                                                    "{} ({})",
+                                                    settings_copy.same_as_writing_language(),
+                                                    language_display_name(&current_lang_code)
+                                                ),
+                                            };
+                                            ui.selectable_value(
+                                                &mut new_ui_language_setting,
+                                                opt.setting.to_string(),
+                                                egui::RichText::new(label).size(body),
+                                            );
+                                        }
+                                    });
+                            }
+
+                            ui.add_space(16.0);
+                            ui.separator();
+                            ui.add_space(12.0);
+
+                            ui.label(egui::RichText::new(settings_copy.writing_language()).size(heading).strong().color(label_color));
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(settings_copy.writing_language_help())
+                                    .size(13.0 * s)
+                                    .color(off_color),
+                            );
+                            ui.add_space(8.0);
+
+                            for lang in AVAILABLE_LANGUAGES {
+                                let is_active = lang.code == current_lang_code;
+                                let is_cached = downloader::language_cached(lang.code, &new_model_size);
+
+                                ui.horizontal(|ui| {
+                                    // Flag + name
+                                    paint_lang_flag(ui, lang.code, 18.0);
+                                    ui.add_space(6.0);
+                                    let color = if is_active {
+                                        on_color
+                                    } else if is_cached {
+                                        active_color
+                                    } else {
+                                        off_color
+                                    };
+                                    ui.label(egui::RichText::new(lang.name).size(body).color(color));
+
+                                    ui.add_space(8.0);
+
+                                    if is_active {
+                                        ui.label(egui::RichText::new(settings_copy.active()).size(14.0 * s).color(on_color));
+                                    } else if is_cached {
+                                        // Already downloaded — offer to activate
+                                        if ui.add(egui::Button::new(
+                                            egui::RichText::new(settings_copy.activate()).size(15.0 * s)
+                                        )).activation_clicked() {
+                                            switch_to_language = Some(lang.code.to_string());
+                                        }
+                                    } else {
+                                        // Not downloaded — offer to download + activate
+                                        if ui.add(egui::Button::new(
+                                            egui::RichText::new(settings_copy.download()).size(15.0 * s)
+                                        )).activation_clicked() {
+                                            switch_to_language = Some(lang.code.to_string());
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                            }
+                            } // end Språk tab
+
+                            // Load errors (if any) — shown on every tab
+                            if !load_errors.is_empty() {
+                                ui.add_space(16.0);
+                                ui.separator();
+                                ui.add_space(12.0);
+                                for err in &load_errors {
+                                    let err_text = settings_error_text(err, settings_copy);
+                                    ui.label(egui::RichText::new(err_text).size(16.0 * s)
+                                        .color(egui::Color32::from_rgb(200, 50, 50)));
+                                }
+                            }
+
+                            // Technical detail: only shown on hover over the version line below.
+                            let bridge_detail = format!("{}: {}", settings_copy.bridge(), bridge_name);
+                            ui.add_space(12.0);
+
+                            // ── Version + auto-update banner ───────────────
+                            // The displayed version prefers Velopack's
+                            // current_version (the *installed* version Velopack
+                            // tracks); falls back to CARGO_PKG_VERSION for
+                            // dev runs / non-Velopack DMGs.
+                            ui.add_space(6.0);
+                            let version_str = self.update_service
+                                .current_version()
+                                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+                            ui.label(
+                                egui::RichText::new(format!("Spell {} — Cognio AS", version_str))
+                                    .size(14.0 * s)
+                                    .color(off_color),
+                            ).on_hover_text(&bridge_detail);
+
+                            // Banner (only when there's something to surface).
+                            // Status::NotInstalled is the only state we hide
+                            // entirely — everything else is informative.
+                            match self.update_service.status() {
+                                crate::updates::Status::NotInstalled
+                                | crate::updates::Status::Idle => {}
+                                crate::updates::Status::Checking => {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(egui::RichText::new(settings_copy.checking_updates())
+                                            .size(13.0 * s).color(off_color));
+                                    });
+                                }
+                                crate::updates::Status::UpToDate => {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(settings_copy.up_to_date())
+                                            .size(13.0 * s).color(on_color));
+                                        if ui.button(
+                                            egui::RichText::new(settings_copy.check_for_updates())
+                                                .size(12.0 * s),
+                                        ).activation_clicked() {
+                                            self.update_service.check_now();
+                                        }
+                                    });
+                                }
+                                crate::updates::Status::Available { version } => {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(settings_copy.update_available(&version))
+                                                .size(14.0 * s).strong().color(active_color),
+                                        );
+                                        if ui.button(
+                                            egui::RichText::new(settings_copy.download_and_restart())
+                                                .size(13.0 * s),
+                                        ).activation_clicked() {
+                                            self.update_service.download_and_restart();
+                                        }
+                                    });
+                                }
+                                crate::updates::Status::Downloading => {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(egui::RichText::new(settings_copy.downloading_update())
+                                            .size(13.0 * s).color(off_color));
+                                    });
+                                }
+                                crate::updates::Status::Ready => {
+                                    ui.add_space(4.0);
+                                    ui.label(egui::RichText::new(settings_copy.update_ready())
+                                        .size(13.0 * s).color(on_color));
+                                }
+                                crate::updates::Status::Error { message } => {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(settings_copy.update_check_failed())
+                                                .size(13.0 * s).color(off_color),
+                                        ).on_hover_text(message);
+                                        if ui.button(
+                                            egui::RichText::new(settings_copy.try_again()).size(12.0 * s),
+                                        ).activation_clicked() {
+                                            self.update_service.check_now();
+                                        }
+                                    });
+                                }
+                            }
+                            }); // end ScrollArea
+                        });
+                },
+            );
+
+            // Apply changes back
+            if new_quality != self.quality {
+                self.quality = new_quality;
+                self.debounce_ms = if self.quality == 0 { 100 } else { 150 };
+                log!("Quality changed to {}", self.quality);
+            }
+            if new_whisper_mode != self.whisper_mode {
+                self.whisper_mode = new_whisper_mode;
+                self.whisper_engine = None;
+                self.whisper_streaming = None;
+                log!("Whisper mode changed to {}", self.whisper_mode);
+            }
+            if new_speak_on_space != self.speak_on_space {
+                self.speak_on_space = new_speak_on_space;
+                log!("Speak on space: {}", self.speak_on_space);
+            }
+            if new_hover_zoom != self.hover_zoom {
+                self.hover_zoom = new_hover_zoom;
+                log!("Hover zoom: {}", self.hover_zoom);
+            }
+            if new_theme != self.theme {
+                self.theme = new_theme;
+                log!("Theme: {}", self.theme);
+            }
+            new_ui_language_setting = normalize_ui_language_setting(&new_ui_language_setting);
+            if new_ui_language_setting != self.ui_language_setting {
+                self.ui_language_setting = new_ui_language_setting.clone();
+                self.ui_language = resolve_ui_language_bundle(&self.ui_language_setting, &*self.language);
+                log!("UI language changed to {}", self.ui_language.code());
+            }
+            if (new_ui_scale - self.ui_scale).abs() > 0.01 {
+                self.ui_scale = new_ui_scale;
+            }
+            let model_size_changed = new_model_size != current_model_size;
+            if let Some(ref voice) = selected_voice {
+                tts::set_voice(voice);
+                tts::speak_word(&tts::available_voices().iter()
+                    .find(|v| v.name == *voice)
+                    .map(|v| v.sample_text.clone())
+                    .unwrap_or_else(|| voice.clone()));
+                save_settings(&UserSettings {
+                    quality: self.quality,
+                    whisper_mode: self.whisper_mode,
+                    speak_on_space: self.speak_on_space,
+                    ui_scale: self.ui_scale,
+                    voice: voice.clone(),
+                    language: self.language.code().to_string(),
+                    ui_language: self.ui_language_setting.clone(),
+                    hover_zoom: self.hover_zoom,
+                    theme: self.theme,
+                    model_size: new_model_size.clone(),
+                    // Preserve any fields not explicitly set above (e.g.
+                    // word_addin_wizard_dismissed) by loading current values.
+                    ..load_settings()
+                });
+            }
+            if open_userdict {
+                self.show_userdict_window = true;
+            }
+            // Save to disk whenever any setting changed
+            if new_quality != quality || new_whisper_mode != whisper_mode
+                || new_speak_on_space != speak_on_space
+                || new_hover_zoom != hover_zoom_prev
+                || new_theme != theme_prev
+                || new_ui_language_setting != ui_language_setting_prev
+                || model_size_changed
+                || (new_ui_scale - ui_scale).abs() > 0.01
+            {
+                save_settings(&UserSettings {
+                    quality: self.quality,
+                    whisper_mode: self.whisper_mode,
+                    speak_on_space: self.speak_on_space,
+                    ui_scale: self.ui_scale,
+                    voice: tts::current_voice(),
+                    language: self.language.code().to_string(),
+                    ui_language: self.ui_language_setting.clone(),
+                    hover_zoom: self.hover_zoom,
+                    theme: self.theme,
+                    model_size: new_model_size.clone(),
+                    ..load_settings()
+                });
+            }
+            if let Some(new_lang) = switch_to_language {
+                // Save the new language and restart — download happens on startup
+                save_settings(&UserSettings {
+                    quality: self.quality,
+                    whisper_mode: self.whisper_mode,
+                    speak_on_space: self.speak_on_space,
+                    ui_scale: self.ui_scale,
+                    voice: tts::current_voice(),
+                    language: new_lang.clone(),
+                    ui_language: self.ui_language_setting.clone(),
+                    hover_zoom: self.hover_zoom,
+                    theme: self.theme,
+                    model_size: new_model_size.clone(),
+                    ..load_settings()
+                });
+                // Restart the process with the new language
+                let exe = std::env::current_exe().unwrap();
+                let mut cmd = std::process::Command::new(exe);
+                cmd.arg("--language").arg(&new_lang);
+                let _ = cmd.spawn();
+                std::process::exit(0);
+            }
+            if model_size_changed {
+                // Restart after performance changes that switch the local
+                // downloaded asset. Startup will fetch anything missing before
+                // the GUI comes back.
+                let exe = std::env::current_exe().unwrap();
+                let mut cmd = std::process::Command::new(exe);
+                cmd.arg("--language").arg(self.language.code());
+                let _ = cmd.spawn();
+                std::process::exit(0);
+            }
+            if do_close {
+                self.show_settings_window = false;
+            }
+        }
+    }
+}
+
 fn normalize_language_code(code: &str) -> &'static str {
     match code {
         "nn" => "nn",
@@ -14960,8 +15152,35 @@ impl UiCopy {
     fn hide_details(self) -> &'static str {
         if self.en() { "Hide details" } else if self.nn() { "Skjul detaljar" } else { "Skjul detaljer" }
     }
+    fn dictation_disabled(self) -> &'static str {
+        if self.en() {
+            "Speech to text needs Dictation. Turn it on in System Settings > Keyboard > Dictation."
+        } else if self.nn() {
+            "Tale til tekst krev diktering. Slå det på i Systeminnstillingar > Tastatur > Diktering."
+        } else {
+            "Tale til tekst krever diktering. Slå det på i Systeminnstillinger > Tastatur > Diktering."
+        }
+    }
     fn speech_not_ready(self) -> &'static str {
         if self.en() { "Speech recognition is not ready yet. Check Settings for details." } else if self.nn() { "Talegjenkjenning er ikkje klar enno. Sjå Innstillingar for detaljar." } else { "Talegjenkjenning er ikke klar ennå. Se Innstillinger for detaljer." }
+    }
+    fn speech_too_slow(self) -> &'static str {
+        if self.en() {
+            "Speech recognition is too slow on this computer. Try shorter sentences."
+        } else if self.nn() {
+            "Talegjenkjenninga er for treg på denne maskina. Prøv kortare setningar."
+        } else {
+            "Talegjenkjenningen er for treg på denne maskinen. Prøv kortere setninger."
+        }
+    }
+    fn speech_service_unavailable(self) -> &'static str {
+        if self.en() {
+            "The speech service is not available right now. Please try again later."
+        } else if self.nn() {
+            "Taletenesta er ikkje tilgjengeleg akkurat no. Prøv igjen seinare."
+        } else {
+            "Taletjenesten er ikke tilgjengelig akkurat nå. Prøv igjen senere."
+        }
     }
     fn microphone_error(self, err: &str) -> String {
         if self.en() { format!("Microphone error: {}", err) } else { format!("Mikrofonfeil: {}", err) }
@@ -15031,6 +15250,10 @@ fn tint_bg(base: egui::Color32, accent: egui::Color32, amount: f32) -> egui::Col
     )
 }
 
+fn toolbar_button_side(icon_size: f32) -> f32 {
+    (icon_size + 7.0).max(18.0)
+}
+
 /// Clickable toolbar icon with a proper accessibility name and stable hitbox.
 fn ax_icon(
     ui: &mut egui::Ui,
@@ -15039,7 +15262,7 @@ fn ax_icon(
     color: egui::Color32,
     label: &str,
 ) -> egui::Response {
-    let side = (icon_size + 7.0).max(18.0);
+    let side = toolbar_button_side(icon_size);
     let (rect, resp) = ui.allocate_exact_size(
         egui::vec2(side, side),
         egui::Sense::click() | egui::Sense::hover(),
@@ -15048,6 +15271,8 @@ fn ax_icon(
     let resp = resp.on_hover_text(label);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        // Soft rounded highlight so it is clear the icon is a button.
+        ui.painter().rect_filled(rect, 6.0, color.gamma_multiply(0.12));
     }
     ui.painter().text(
         rect.center(),
@@ -15065,7 +15290,7 @@ fn ax_close_icon(
     color: egui::Color32,
     label: &str,
 ) -> egui::Response {
-    let side = (icon_size + 7.0).max(18.0);
+    let side = toolbar_button_side(icon_size);
     let (rect, resp) = ui.allocate_exact_size(
         egui::vec2(side, side),
         egui::Sense::click() | egui::Sense::hover(),
@@ -15108,6 +15333,31 @@ fn response_clicked(ui: &egui::Ui, resp: &egui::Response, use_press_event: bool)
         })
     } else {
         resp.clicked()
+    }
+}
+
+/// Click for windows that may not be active (Settings): macOS and Windows
+/// spend the first click on activating the window, so the release alone
+/// never makes a `clicked()`. Count the mouse-down there, like the toolbar.
+trait ActivationClick {
+    fn activation_clicked(&self) -> bool;
+}
+
+impl ActivationClick for egui::Response {
+    fn activation_clicked(&self) -> bool {
+        if !cfg!(any(target_os = "windows", target_os = "macos")) {
+            return self.clicked();
+        }
+        self.enabled()
+            && self.ctx.input(|i| {
+                press_event_hits_response(
+                    i.pointer.button_pressed(egui::PointerButton::Primary),
+                    self.hovered(),
+                    i.pointer.interact_pos(),
+                    self.rect,
+                    cfg!(target_os = "macos"),
+                )
+            })
     }
 }
 
@@ -15327,7 +15577,7 @@ fn run_word_addin_wizard() -> bool {
 
     let options = eframe::NativeOptions {
         viewport: spell_viewport_builder()
-            .with_inner_size([520.0, 480.0])
+            .with_inner_size([520.0, 300.0])
             .with_decorations(true)
             .with_title("Spell — Word-integrasjon"),
         ..Default::default()
@@ -15336,12 +15586,25 @@ fn run_word_addin_wizard() -> bool {
     struct WizardApp {
         phase: Arc<Mutex<Phase>>,
         dismissed: Arc<Mutex<bool>>,
+        /// Window height last requested, so the window fits each phase's content.
+        height: f32,
     }
 
     impl eframe::App for WizardApp {
+        fn ui(&mut self, _ui: &mut egui::Ui, _frame: &mut eframe::Frame) {}
+
         fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
             ctx.set_visuals(egui::Visuals::light());
             let phase = self.phase.lock().map(|p| p.clone()).unwrap_or(Phase::Initial);
+            let wanted = match phase {
+                Phase::Initial | Phase::Installing => 300.0,
+                Phase::Error(_) => 340.0,
+                Phase::Done => 480.0,
+            };
+            if (wanted - self.height).abs() > 0.5 {
+                self.height = wanted;
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(520.0, wanted)));
+            }
 
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(egui::Color32::WHITE).inner_margin(28.0))
@@ -15361,7 +15624,8 @@ fn run_word_addin_wizard() -> bool {
                                     .size(14.5).color(egui::Color32::from_rgb(80, 80, 80)));
                                 ui.add_space(28.0);
                                 ui.horizontal(|ui| {
-                                    ui.add_space(40.0);
+                                    // Centre the two buttons (130 + 12 + 200 wide).
+                                    ui.add_space(((ui.available_width() - 342.0) / 2.0).max(0.0));
                                     if ui.add_sized([130.0, 36.0],
                                         egui::Button::new(egui::RichText::new("Hopp over").size(15.0)),
                                     ).clicked() {
@@ -15372,6 +15636,7 @@ fn run_word_addin_wizard() -> bool {
                                     if ui.add_sized([200.0, 36.0],
                                         egui::Button::new(
                                             egui::RichText::new("Installer integrasjon").size(15.0).strong()
+                                                .color(egui::Color32::WHITE)
                                         ).fill(egui::Color32::from_rgb(40, 110, 200)),
                                     ).clicked() {
                                         // Run setup in a background thread. The osascript admin
@@ -15441,7 +15706,7 @@ fn run_word_addin_wizard() -> bool {
                                     .size(13.0).color(egui::Color32::from_rgb(120, 60, 60)));
                                 ui.add_space(20.0);
                                 ui.horizontal(|ui| {
-                                    ui.add_space(80.0);
+                                    ui.add_space(((ui.available_width() - 232.0) / 2.0).max(0.0));
                                     if ui.add_sized([110.0, 32.0],
                                         egui::Button::new("Prøv igjen"),
                                     ).clicked() {
@@ -15469,6 +15734,7 @@ fn run_word_addin_wizard() -> bool {
         Box::new(move |_cc| Ok(Box::new(WizardApp {
             phase: phase_for_app,
             dismissed: dismissed_for_app,
+            height: 300.0,
         }) as Box<dyn eframe::App>)),
     );
 
