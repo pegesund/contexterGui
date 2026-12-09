@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 static DEBUG_LOGGING: AtomicBool = AtomicBool::new(false);
 
 pub static LOG_FILE: std::sync::LazyLock<Mutex<std::fs::File>> = std::sync::LazyLock::new(|| {
-    let path = std::env::temp_dir().join("spell.log");
+    let path = if std::env::args().any(|a| a == "--editor-service") {
+        std::path::PathBuf::from(if cfg!(windows) { "NUL" } else { "/dev/null" })
+    } else { std::env::temp_dir().join("spell.log") };
     eprintln!("Logging to: {}", path.display());
     // Truncate once at startup (fresh log per run), then reopen in APPEND
     // mode. The STT worker threads log through a separate append handle

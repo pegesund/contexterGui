@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::sync::mpsc;
 
 fn stt_log(msg: &str) {
+    if std::env::args().any(|a| a == "--editor-service") { return; }
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/spell-stt.log") {
         let _ = writeln!(f, "{}", msg);
@@ -44,10 +45,36 @@ fn apple_locale_for_stt_code(stt_language_code: &str) -> &'static str {
     }
 }
 
+/// Load the frameworks explicitly: Spell's GUI may have loaded AppKit, but its editor child has no GUI.
+fn prepare_speech_recognition() -> Result<(), String> {
+    use objc::runtime::Class;
+    use objc::*;
+    use block::ConcreteBlock;
+    static FRAMEWORKS: std::sync::OnceLock<Result<(libloading::Library, libloading::Library), String>> = std::sync::OnceLock::new();
+    FRAMEWORKS.get_or_init(|| unsafe {
+        let speech = libloading::Library::new("/System/Library/Frameworks/Speech.framework/Speech").map_err(|_| "Speech recognition is unavailable.".to_string())?;
+        let audio = libloading::Library::new("/System/Library/Frameworks/AVFoundation.framework/AVFoundation").map_err(|_| "Audio recording is unavailable.".to_string())?;
+        Ok((speech, audio))
+    }).as_ref().map_err(Clone::clone)?;
+    unsafe {
+        let cls=Class::get("SFSpeechRecognizer").ok_or("Speech recognition is unavailable.")?;
+        let mut status: i64 = msg_send![cls, authorizationStatus];
+        if status == 0 {
+            let (tx,rx)=std::sync::mpsc::channel();
+            let callback=ConcreteBlock::new(move |value: i64| {let _=tx.send(value);}).copy();
+            let _: () = msg_send![cls, requestAuthorization: &*callback];
+            status=rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| "Speech permission request timed out. Try again.".to_string())?;
+        }
+        if status != 3 {return Err("Allow speech recognition for Concentrate in System Settings → Privacy & Security.".into());}
+    }
+    Ok(())
+}
+
 /// Start live recording with streaming SFSpeechRecognizer.
 /// Audio from cpal is fed directly to SFSpeechAudioBufferRecognitionRequest.
 /// Partial results stream to the UI while recording.
 pub fn start_recording_live(stt_language_code: &str) -> Result<MicHandle, String> {
+    prepare_speech_recognition()?;
     if MIC_RECORDING.load(Ordering::Relaxed) {
         return Err("Already recording".into());
     }
@@ -143,12 +170,12 @@ pub fn start_recording_live(stt_language_code: &str) -> Result<MicHandle, String
                     let cstr: *const i8 = msg_send![formatted, UTF8String];
                     let s = CStr::from_ptr(cstr).to_string_lossy().to_string();
                     let is_final: BOOL = msg_send![result, isFinal];
-                    stt_log(&format!("STT {}: '{}'", if is_final == YES { "final" } else { "partial" }, &s[..s.len().min(60)]));
+                    stt_log(&format!("STT {}: '{}'", if is_final == YES { "final" } else { "partial" }, &s.chars().take(60).collect::<String>()));
                     if is_final == YES {
                         // Use final if non-empty, otherwise fall back to last partial
                         let text = if s.is_empty() {
                             let fallback = last_partial2.lock().unwrap().clone();
-                            stt_log(&format!("STT using last partial as final: '{}'", &fallback[..fallback.len().min(60)]));
+                            stt_log(&format!("STT using last partial as final: '{}'", &fallback.chars().take(60).collect::<String>()));
                             fallback
                         } else {
                             s

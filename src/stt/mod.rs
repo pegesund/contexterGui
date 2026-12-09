@@ -679,6 +679,7 @@ fn find_quiet_cut(buf: &[f32], from: usize, to: usize, frame_len: usize) -> usiz
 }
 
 fn mic_log(msg: &str) {
+    if std::env::args().any(|a| a == "--editor-service") { return; }
     use std::io::Write;
     let path = std::env::temp_dir().join("spell.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {

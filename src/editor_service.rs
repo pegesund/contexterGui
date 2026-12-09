@@ -1,101 +1,377 @@
 //! Versioned private stdio protocol for Concentrate's editor. Text stays local.
-use std::collections::HashMap;
-use std::io::{BufRead, Write};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::{BufRead, Read, Write};
 
 const MAX_TEXT: usize = 32_768;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request { id: u64, op: String, #[serde(default)] language: String, #[serde(default)] text: String }
+struct Request {
+    id: u64,
+    op: String,
+    #[serde(default)]
+    language: String,
+    #[serde(default)]
+    text: String,
+}
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Finding { start: usize, length: usize, word: String, suggestions: Vec<String> }
-struct Dictionary { analyzer: mtag::Analyzer, fst: fst::raw::Fst<Vec<u8>>, freq: HashMap<String,u64> }
-struct Service { dictionaries: HashMap<String, Dictionary>, mic: Option<crate::stt::MicHandle>, tts_ready: bool }
-impl Service {
- fn handle(&mut self, r: &Request) -> Result<serde_json::Value, String> {
-  if !matches!(r.language.as_str(), "nb" | "nn") { return Err("Choose Bokmål or Nynorsk.".into()); }
-  if r.text.encode_utf16().count() > MAX_TEXT { return Err("Select at most 32768 characters.".into()); }
-  let lang = language::resolve_language(&r.language).map_err(|_| "Unsupported language")?;
-  match r.op.as_str() {
-   "hello" => Ok(serde_json::json!({"version":1})),
-   "check" => {
-    if !self.dictionaries.contains_key(&r.language) {
-     let paths = crate::resolve_paths(&*lang,"base");
-     let path = paths.mtag_fst.to_str().ok_or("Invalid dictionary path")?;
-     let analyzer = mtag::Analyzer::new(path).map_err(|_| "Install this language in Spell first.")?;
-     let fst = crate::compound_walker::load_fst_from_mfst(path).map_err(|_| "Spell dictionary is unavailable.")?;
-     let freq = nostos_cognio::wordfreq::load_wordfreq(&paths.wordfreq,10);
-     self.dictionaries.insert(r.language.clone(), Dictionary {analyzer,fst,freq});
-    }
-    let d = &self.dictionaries[&r.language];
-    let regex = regex::Regex::new(r"[\p{L}\p{M}]+(?:['’-][\p{L}\p{M}]+)*").unwrap();
-    let mut findings = Vec::new();
-    for m in regex.find_iter(&r.text) {
-     let word = m.as_str();
-     let lower = word.to_lowercase();
-     if word.chars().count() > 48 || d.analyzer.dict_lookup(word).is_some() || d.analyzer.dict_lookup(&lower).is_some() {continue;}
-     let candidates = crate::spelling_scorer::find_candidates_pipeline(&d.analyzer,Some(&d.fst),Some(&d.freq),&[],&HashMap::new(),&lower,&r.text,&*lang);
-     findings.push(Finding {start:r.text[..m.start()].encode_utf16().count(), length:word.encode_utf16().count(), word:word.into(), suggestions:candidates.into_iter().take(8).map(|(w,_)|w).collect()});
-     if findings.len() == 100 {break;}
-    }
-    Ok(serde_json::json!({"findings":findings}))
-   },
-   "speak" => {
-    if !self.tts_ready {crate::tts::init_tts(&*lang); self.tts_ready=true;}
-    if !crate::tts::tts_available() {return Err("No speech voice is available in Spell.".into());}
-    crate::tts::speak_selected_text(&r.text,&r.language);
-    Ok(serde_json::json!({}))
-   },
-   "stopSpeech" => {crate::tts::stop_speaking();Ok(serde_json::json!({}))},
-   "startDictation" => {
-    if self.mic.is_some() {return Err("Dictation is already running.".into());}
-    #[cfg(target_os="macos")]
-    let handle = crate::stt::start_recording_live(lang.stt_language_code());
-    #[cfg(target_os="windows")]
-    let handle = {
-     let (fast,_,_) = lang.whisper_model_names();
-     let path=crate::downloader::whisper_model_path(&r.language,fast);
-     let engine=crate::stt::WhisperEngine::load(&crate::whisper_dll_dir().to_string_lossy(),&path.to_string_lossy(),&*lang,&*lang)?;
-     let shared=std::sync::Arc::new(std::sync::Mutex::new(Box::new(engine) as Box<dyn crate::stt::SttEngine>));
-     crate::stt::start_recording(shared.clone(),shared,false,lang.ui_no_audio_captured().into())
-    };
-    #[cfg(not(any(target_os="macos",target_os="windows")))]
-    let handle: Result<crate::stt::MicHandle,String> = Err("Unsupported platform".into());
-    self.mic=Some(handle?);Ok(serde_json::json!({}))
-   },
-   "finishDictation" => {if let Some(h)=&self.mic {h.stop();} Ok(serde_json::json!({}))},
-   "pollDictation" => {
-    let mut text=String::new(); let mut finished=false;
-    if let Some(h)=&self.mic {
-     loop { match h.result_rx.try_recv() {
-      Ok(result)=>{text=result.text;finished=!result.partial;if finished {break;}},
-      Err(std::sync::mpsc::TryRecvError::Disconnected)=>{finished=true;break;},
-      Err(_)=>break
-     }}
-    } else {finished=true;}
-    if finished {self.mic=None;}
-    // Existing STT engines also return human-readable errors through this channel.
-    if text.starts_with("Feil:") || text.starts_with('(') {return Err("Speech recognition failed or captured no speech. Check microphone and speech permissions.".into());}
-    Ok(serde_json::json!({"text":text,"finished":finished}))
-   },
-   _ => Err("Unknown editor operation.".into())
-  }
- }
+struct Finding {
+    start: usize,
+    length: usize,
+    word: String,
+    suggestions: Vec<String>,
 }
+struct Dictionary {
+    analyzer: mtag::Analyzer,
+    fst: fst::raw::Fst<Vec<u8>>,
+    freq: HashMap<String, u64>,
+}
+struct Service {
+    dictionaries: HashMap<String, Dictionary>,
+    mic: Option<crate::stt::MicHandle>,
+    tts_ready: bool,
+    model: Option<nostos_cognio::model::Model>,
+    model_attempted: bool,
+}
+impl Service {
+    fn handle(&mut self, r: &Request) -> Result<serde_json::Value, String> {
+        if !matches!(r.language.as_str(), "nb" | "nn") {
+            return Err("Choose Bokmål or Nynorsk.".into());
+        }
+        if r.text.encode_utf16().count() > MAX_TEXT {
+            return Err("Select at most 32768 characters.".into());
+        }
+        let lang = language::resolve_language(&r.language).map_err(|_| "Unsupported language")?;
+        match r.op.as_str() {
+            "hello" => Ok(serde_json::json!({"version":1})),
+            "check" => {
+                if !self.dictionaries.contains_key(&r.language) {
+                    let paths = editor_paths(&*lang);
+                    let path = paths.mtag_fst.to_str().ok_or("Invalid dictionary path")?;
+                    let analyzer = mtag::Analyzer::new(path)
+                        .map_err(|_| "Install this language in Spell first.")?;
+                    let fst = crate::compound_walker::load_fst_from_mfst(path)
+                        .map_err(|_| "Spell dictionary is unavailable.")?;
+                    let freq = nostos_cognio::wordfreq::load_wordfreq(&paths.wordfreq, 10);
+                    self.dictionaries.insert(
+                        r.language.clone(),
+                        Dictionary {
+                            analyzer,
+                            fst,
+                            freq,
+                        },
+                    );
+                }
+                if !self.model_attempted {
+                    self.model_attempted = true;
+                    let paths = editor_paths(&*lang);
+                    if std::env::var_os("ORT_DYLIB_PATH").is_none() {
+                        for path in ort_candidates() {
+                            if std::path::Path::new(&path).is_file() {
+                                unsafe {
+                                    std::env::set_var("ORT_DYLIB_PATH", path);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if paths.onnx.is_file()
+                        && paths.tokenizer.is_file()
+                        && std::env::var_os("ORT_DYLIB_PATH").is_some()
+                    {
+                        self.model = nostos_cognio::model::Model::load(
+                            &paths.onnx.to_string_lossy(),
+                            &paths.tokenizer.to_string_lossy(),
+                        )
+                        .ok();
+                    }
+                }
+                let d = &self.dictionaries[&r.language];
+                let regex = regex::Regex::new(r"[\p{L}\p{M}]+(?:['’-][\p{L}\p{M}]+)*").unwrap();
+                let mut findings = Vec::new();
+                for m in regex.find_iter(&r.text) {
+                    let word = m.as_str();
+                    let lower = word.to_lowercase();
+                    if word.chars().count() > 48
+                        || d.analyzer.dict_lookup(word).is_some()
+                        || d.analyzer.dict_lookup(&lower).is_some()
+                    {
+                        continue;
+                    }
+                    let mut candidates = crate::spelling_scorer::find_candidates_pipeline(
+                        &d.analyzer,
+                        Some(&d.fst),
+                        Some(&d.freq),
+                        &[],
+                        &HashMap::new(),
+                        &lower,
+                        &r.text,
+                        &*lang,
+                    );
+                    if let Some(model) = self.model.as_mut() {
+                        let before: String = r.text[..m.start()]
+                            .chars()
+                            .rev()
+                            .take(256)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect();
+                        let after: String = r.text[m.end()..].chars().take(256).collect();
+                        candidates = crate::spelling_scorer::bert_score_only(
+                            model,
+                            &candidates,
+                            &before.to_lowercase(),
+                            &after.to_lowercase(),
+                            &format!("{}{}{}", before, word, after),
+                        );
+                    }
+                    findings.push(Finding {
+                        start: r.text[..m.start()].encode_utf16().count(),
+                        length: word.encode_utf16().count(),
+                        word: word.into(),
+                        suggestions: candidates.into_iter().take(8).map(|(w, _)| w).collect(),
+                    });
+                    if findings.len() == 100 {
+                        break;
+                    }
+                }
+                Ok(serde_json::json!({"findings":findings}))
+            }
+            "speak" => {
+                if !self.tts_ready {
+                    crate::tts::init_tts(&*lang);
+                    self.tts_ready = true;
+                }
+                if !crate::tts::tts_available() {
+                    return Err("No speech voice is available in Spell.".into());
+                }
+                crate::tts::speak_selected_text(&r.text, &r.language);
+                Ok(serde_json::json!({}))
+            }
+            "stopSpeech" => {
+                crate::tts::stop_speaking();
+                Ok(serde_json::json!({}))
+            }
+            "startDictation" => {
+                if self.mic.is_some() {
+                    return Err("Dictation is already running.".into());
+                }
+                #[cfg(target_os = "macos")]
+                let handle = crate::stt::start_recording_live(lang.stt_language_code());
+                #[cfg(target_os = "windows")]
+                let handle = {
+                    let (fast, _, _) = lang.whisper_model_names();
+                    let path = crate::downloader::whisper_model_path(&r.language, fast);
+                    let engine = crate::stt::WhisperEngine::load(
+                        &crate::whisper_dll_dir().to_string_lossy(),
+                        &path.to_string_lossy(),
+                        &*lang,
+                        &*lang,
+                    )?;
+                    let shared = std::sync::Arc::new(std::sync::Mutex::new(
+                        Box::new(engine) as Box<dyn crate::stt::SttEngine>
+                    ));
+                    crate::stt::start_recording(
+                        shared.clone(),
+                        shared,
+                        false,
+                        lang.ui_no_audio_captured().into(),
+                    )
+                };
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                let handle: Result<crate::stt::MicHandle, String> =
+                    Err("Unsupported platform".into());
+                self.mic = Some(handle?);
+                Ok(serde_json::json!({}))
+            }
+            "finishDictation" => {
+                if let Some(h) = &self.mic {
+                    h.stop();
+                }
+                Ok(serde_json::json!({}))
+            }
+            "pollDictation" => {
+                let mut text = String::new();
+                let mut finished = false;
+                if let Some(h) = &self.mic {
+                    loop {
+                        match h.result_rx.try_recv() {
+                            Ok(result) => {
+                                text = result.text;
+                                finished = !result.partial;
+                                if finished {
+                                    break;
+                                }
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                finished = true;
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                } else {
+                    finished = true;
+                }
+                if finished {
+                    self.mic = None;
+                }
+                // Existing STT engines also return human-readable errors through this channel.
+                if text.starts_with("Feil:") || text.starts_with('(') {
+                    if text.contains("Dictation") || text.contains("Siri") {
+                        return Err(crate::ui_copy_for(&r.language)
+                            .dictation_disabled()
+                            .to_string());
+                    }
+                    return Err("Speech recognition failed or captured no speech. Check microphone and speech permissions.".into());
+                }
+                Ok(serde_json::json!({"text":text,"finished":finished}))
+            }
+            _ => Err("Unknown editor operation.".into()),
+        }
+    }
+}
+fn editor_paths(lang: &dyn language::LanguageBundle) -> crate::ResolvedPaths {
+    let mut paths = crate::resolve_paths(lang, "base");
+    let bundled = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|x| x.join("data")));
+    let cache = crate::downloader::data_dir();
+    let code = lang.code();
+    let fst = if code == "nn" {
+        "fullform_nn.mfst"
+    } else {
+        "fullform_bm.mfst"
+    };
+    let freq = if code == "nn" {
+        "wordfreq_nn.tsv"
+    } else {
+        "wordfreq_bm.tsv"
+    };
+    let choose = |relative: &std::path::Path, fallback: &std::path::Path| {
+        if let Some(root) = &bundled {
+            let p = root.join(relative);
+            if p.is_file() {
+                return p;
+            }
+        }
+        let p = cache.join(relative);
+        if p.is_file() || !cfg!(debug_assertions) {
+            return p;
+        }
+        fallback.to_path_buf()
+    };
+    let lang_dir = std::path::PathBuf::from("lang").join(code);
+    paths.mtag_fst = choose(&lang_dir.join(fst), &paths.mtag_fst);
+    paths.wordfreq = choose(&lang_dir.join(freq), &paths.wordfreq);
+    paths.onnx = choose(
+        std::path::Path::new("models/bert/norbert4_base_int8.onnx"),
+        &paths.onnx,
+    );
+    paths.tokenizer = choose(
+        std::path::Path::new("models/bert/tokenizer.json"),
+        &paths.tokenizer,
+    );
+    paths
+}
+
+fn ort_candidates() -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            paths.push(
+                dir.join("Frameworks")
+                    .join(if cfg!(windows) {
+                        "onnxruntime.dll"
+                    } else {
+                        "libonnxruntime.dylib"
+                    })
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            paths.push(
+                dir.join(if cfg!(windows) {
+                    "onnxruntime.dll"
+                } else {
+                    "libonnxruntime.dylib"
+                })
+                .to_string_lossy()
+                .into_owned(),
+            );
+        }
+    }
+    if cfg!(target_os = "macos") {
+        paths.push("/opt/homebrew/lib/libonnxruntime.dylib".into());
+        paths.push("/usr/local/lib/libonnxruntime.dylib".into());
+    }
+    paths
+}
+fn run_protocol() {
+    let mut service = Service {
+        dictionaries: HashMap::new(),
+        mic: None,
+        tts_ready: false,
+        model: None,
+        model_attempted: false,
+    };
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let stdout = std::io::stdout();
+    loop {
+        let mut line = String::new();
+        // Bound input before allocating/parsing arbitrary JSON. One child per editor.
+        match input.by_ref().take(262_145).read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            _ => {}
+        }
+        if line.len() > 262_144 || !line.ends_with('\n') {
+            break;
+        }
+        let response = match serde_json::from_str::<Request>(&line) {
+            Ok(request) => match service.handle(&request) {
+                Ok(value) => serde_json::json!({"id":request.id,"ok":true,"result":value}),
+                Err(error) => serde_json::json!({"id":request.id,"ok":false,"error":error}),
+            },
+            Err(_) => serde_json::json!({"id":0,"ok":false,"error":"Invalid editor request."}),
+        };
+        let mut output = stdout.lock();
+        if serde_json::to_writer(&mut output, &response).is_err()
+            || writeln!(output).is_err()
+            || output.flush().is_err()
+        {
+            break;
+        }
+    }
+    if let Some(h) = service.mic {
+        h.stop();
+    }
+    crate::tts::stop_speaking();
+}
+
+/// Speech callbacks use the main run loop on macOS; stdin must not block that thread.
 pub fn run() {
- let mut service=Service {dictionaries:HashMap::new(),mic:None,tts_ready:false};
- let stdin=std::io::stdin();let mut input=stdin.lock();let stdout=std::io::stdout();let mut output=stdout.lock();
- loop {
-  let mut line=String::new();
-  // Bound input before allocating/parsing arbitrary JSON. One child per editor.
-  match input.by_ref().take(262_145).read_line(&mut line) {Ok(0)|Err(_)=>break,_=>{}}
-  if line.len()>262_144 || !line.ends_with('\n') {break;}
-  let response=match serde_json::from_str::<Request>(&line) {
-   Ok(request)=>match service.handle(&request) {Ok(value)=>serde_json::json!({"id":request.id,"ok":true,"result":value}),Err(error)=>serde_json::json!({"id":request.id,"ok":false,"error":error})},
-   Err(_)=>serde_json::json!({"id":0,"ok":false,"error":"Invalid editor request."})
-  };
-  if serde_json::to_writer(&mut output,&response).is_err() || writeln!(output).is_err() || output.flush().is_err() {break;}
- }
- if let Some(h)=service.mic {h.stop();}crate::tts::stop_speaking();
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            static kCFRunLoopDefaultMode: *const std::ffi::c_void;
+            fn CFRunLoopRunInMode(
+                mode: *const std::ffi::c_void,
+                seconds: f64,
+                return_after_source: u8,
+            ) -> i32;
+        }
+        let worker = std::thread::spawn(run_protocol);
+        while !worker.is_finished() {
+            unsafe {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 0);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = worker.join();
+    }
+    #[cfg(not(target_os = "macos"))]
+    run_protocol();
 }
