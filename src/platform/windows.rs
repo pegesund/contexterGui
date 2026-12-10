@@ -272,7 +272,7 @@ fn swipl_dll_candidates() -> Vec<PathBuf> {
     candidates
 }
 
-fn find_swipl_dll() -> String {
+pub(crate) fn find_swipl_dll() -> String {
     let candidates = swipl_dll_candidates();
     for path in &candidates {
         if path.exists() {

@@ -3,9 +3,13 @@ use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::sync::mpsc;
 
 fn stt_log(msg: &str) {
-    if std::env::args().any(|a| a == "--editor-service") { return; }
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/spell-stt.log") {
+    let path = if std::env::args().any(|a| a == "--editor-service") {
+        // Editor mode: stage/error diagnostics only, never recognised text, and only when QA opts in.
+        if msg.starts_with("STT partial") || msg.starts_with("STT final") || msg.starts_with("STT using") { return; }
+        match std::env::var_os("SPELL_EDITOR_DIAG_LOG") { Some(p) => std::path::PathBuf::from(p), None => return }
+    } else { std::path::PathBuf::from("/tmp/spell-stt.log") };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{}", msg);
     }
 }
@@ -314,6 +318,11 @@ pub fn start_recording_live(stt_language_code: &str) -> Result<MicHandle, String
 
         // Stop recording
         drop(stream);
+        {
+            let buf = audio_buf.lock().unwrap();
+            let peak = buf.iter().fold(0f32, |m, v| m.max(v.abs()));
+            stt_log(&format!("Audio captured: {} samples ({:.1}s), peak {:.4}", buf.len(), buf.len() as f32 / sample_rate as f32, peak));
+        }
 
         // End the recognition request
         let req = *request_ptr.lock().unwrap();

@@ -27,8 +27,19 @@ struct Dictionary {
     fst: fst::raw::Fst<Vec<u8>>,
     freq: HashMap<String, u64>,
 }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GrammarFinding {
+    start: usize,
+    length: usize,
+    word: String,
+    rule: String,
+    message: String,
+    suggestions: Vec<String>,
+}
 struct Service {
     dictionaries: HashMap<String, Dictionary>,
+    grammar: HashMap<String, Result<nostos_cognio::grammar::swipl_checker::SwiGrammarChecker, String>>,
     mic: Option<crate::stt::MicHandle>,
     tts_ready: bool,
     model: Option<nostos_cognio::model::Model>,
@@ -139,6 +150,32 @@ impl Service {
                 }
                 Ok(serde_json::json!({"findings":findings}))
             }
+            "grammar" => {
+                if !self.grammar.contains_key(&r.language) {
+                    let paths = editor_paths(&*lang);
+                    let loaded = if !paths.prolog_rules.is_file() {
+                        Err("Grammar rules are not installed for this language in Spell.".to_string())
+                    } else {
+                        nostos_cognio::grammar::swipl_checker::SwiGrammarChecker::new(
+                            &crate::platform::swipl_library_path(),
+                            &paths.mtag_fst.to_string_lossy(),
+                            &paths.prolog_rules.to_string_lossy(),
+                            &paths.prolog_dir.to_string_lossy(),
+                        )
+                        .map_err(|e| {
+                            eprintln!("editor grammar load failed: {e}");
+                            "Grammar checking is unavailable.".to_string()
+                        })
+                    };
+                    self.grammar.insert(r.language.clone(), loaded);
+                }
+                let checker = match self.grammar.get_mut(&r.language) {
+                    Some(Ok(c)) => c,
+                    Some(Err(e)) => return Err(e.clone()),
+                    None => return Err("Grammar checking is unavailable.".into()),
+                };
+                Ok(serde_json::json!({"findings": grammar_findings(checker, &r.text)}))
+            }
             "speak" => {
                 if !self.tts_ready {
                     crate::tts::init_tts(&*lang);
@@ -225,7 +262,9 @@ impl Service {
                             .dictation_disabled()
                             .to_string());
                     }
-                    return Err("Speech recognition failed or captured no speech. Check microphone and speech permissions.".into());
+                    // System error descriptions only (never recognised speech): keep the cause visible.
+                    let detail = text.trim_start_matches("Feil:").trim();
+                    return Err(format!("Speech recognition failed or captured no speech ({}). Check microphone and speech permissions.", detail));
                 }
                 Ok(serde_json::json!({"text":text,"finished":finished}))
             }
@@ -233,6 +272,47 @@ impl Service {
         }
     }
 }
+/// Run the Prolog rules per sentence and map each error back to UTF-16
+/// offsets in the editor text (the editor's own unit).
+fn grammar_findings(
+    checker: &mut nostos_cognio::grammar::swipl_checker::SwiGrammarChecker,
+    text: &str,
+) -> Vec<GrammarFinding> {
+    let sentence_re = regex::Regex::new(r"[^.!?\n]+[.!?]*").unwrap();
+    let word_re = regex::Regex::new(r"[\p{L}\p{M}\p{N}]+(?:['’-][\p{L}\p{M}]+)*").unwrap();
+    let mut out = Vec::new();
+    for s in sentence_re.find_iter(text) {
+        let sentence = s.as_str();
+        if !sentence.chars().any(|c| c.is_alphabetic()) {
+            continue;
+        }
+        let words: Vec<_> = word_re.find_iter(sentence).collect();
+        for e in checker.check_sentence(sentence.trim()) {
+            // Prefer the same word nearest the reported token position.
+            let hit = words
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.as_str().eq_ignore_ascii_case(&e.word) || m.as_str().to_lowercase() == e.word.to_lowercase())
+                .min_by_key(|(i, _)| i.abs_diff(e.position))
+                .map(|(_, m)| *m);
+            let Some(m) = hit else { continue };
+            let abs = s.start() + m.start();
+            out.push(GrammarFinding {
+                start: text[..abs].encode_utf16().count(),
+                length: m.as_str().encode_utf16().count(),
+                word: m.as_str().to_string(),
+                rule: e.rule_name,
+                message: e.explanation,
+                suggestions: if e.suggestion.is_empty() { vec![] } else { vec![e.suggestion] },
+            });
+            if out.len() == 100 {
+                return out;
+            }
+        }
+    }
+    out
+}
+
 fn editor_paths(lang: &dyn language::LanguageBundle) -> crate::ResolvedPaths {
     let mut paths = crate::resolve_paths(lang, "base");
     let bundled = std::env::current_exe()
@@ -266,6 +346,12 @@ fn editor_paths(lang: &dyn language::LanguageBundle) -> crate::ResolvedPaths {
     let lang_dir = std::path::PathBuf::from("lang").join(code);
     paths.mtag_fst = choose(&lang_dir.join(fst), &paths.mtag_fst);
     paths.wordfreq = choose(&lang_dir.join(freq), &paths.wordfreq);
+    paths.prolog_rules = choose(&lang_dir.join("grammar_rules.pl"), &paths.prolog_rules);
+    paths.prolog_dir = paths
+        .prolog_rules
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| paths.prolog_dir.clone());
     paths.onnx = choose(
         std::path::Path::new("models/bert/norbert4_base_int8.onnx"),
         &paths.onnx,
@@ -311,6 +397,7 @@ fn ort_candidates() -> Vec<String> {
 fn run_protocol() {
     let mut service = Service {
         dictionaries: HashMap::new(),
+        grammar: HashMap::new(),
         mic: None,
         tts_ready: false,
         model: None,

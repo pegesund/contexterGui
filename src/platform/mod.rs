@@ -268,3 +268,13 @@ impl PlatformServices for StubPlatform {
     fn swipl_path(&self) -> &str { "libswipl.so" }
     fn init_tts(&self, _lang: &dyn language::LanguageVoice) {}
 }
+
+/// SWI-Prolog library for the grammar rules, without building a platform.
+pub fn swipl_library_path() -> String {
+    #[cfg(target_os = "macos")]
+    return macos::find_swipl_dylib();
+    #[cfg(target_os = "windows")]
+    return windows::find_swipl_dll();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    return "libswipl.so".into();
+}

@@ -19,7 +19,7 @@ fn bundled_framework(name: &str) -> Option<String> {
     path.exists().then(|| path.to_string_lossy().into_owned())
 }
 
-fn find_swipl_dylib() -> String {
+pub(crate) fn find_swipl_dylib() -> String {
     if let Some(path) = bundled_framework("libswipl.dylib") {
         return path;
     }
