@@ -1096,7 +1096,7 @@ fn keep_error_during_verified_addin_replacement(
     addin_replacement_echo && matches!(category, ErrorCategory::Spelling)
 }
 
-fn apply_original_initial_case(raw: &str, original: &str) -> String {
+pub(crate) fn apply_original_initial_case(raw: &str, original: &str) -> String {
     let mut s = raw.trim_matches(|c: char| c.is_whitespace() || c.is_control()).to_string();
     if s.is_empty() {
         return s;

@@ -580,6 +580,11 @@ const BOKMAL_TO_NYNORSK: &[(&str, &str)] = &[
     ("kirke", "kyrkje"), ("syk", "sjuk"),
 ];
 
+/// The Nynorsk form of a common Bokmål word ("jeg" -> "eg"), if listed.
+pub fn nynorsk_form_of(word_lower: &str) -> Option<&'static str> {
+    BOKMAL_TO_NYNORSK.iter().find(|(nb, _)| *nb == word_lower).map(|(_, nn)| *nn)
+}
+
 pub fn find_candidates_pipeline(
     analyzer: &mtag::Analyzer,
     compound_fst: Option<&fst::raw::Fst<Vec<u8>>>,

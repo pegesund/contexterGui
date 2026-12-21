@@ -138,11 +138,17 @@ impl Service {
                             &format!("{}{}{}", before, word, after),
                         );
                     }
+                    let suggestions = editor_suggestions(
+                        candidates.into_iter().map(|(w, _)| w).collect(),
+                        &r.language,
+                        word,
+                        |w| d.analyzer.has_word(w),
+                    );
                     findings.push(Finding {
                         start: r.text[..m.start()].encode_utf16().count(),
                         length: word.encode_utf16().count(),
                         word: word.into(),
-                        suggestions: candidates.into_iter().take(8).map(|(w, _)| w).collect(),
+                        suggestions,
                     });
                     if findings.len() == 100 {
                         break;
@@ -461,4 +467,62 @@ pub fn run() {
     }
     #[cfg(not(target_os = "macos"))]
     run_protocol();
+}
+
+/// The suggestions shown for one word: at most 8, in the typed word's case.
+/// Under Nynorsk the Nynorsk form of a common Bokmal word comes first: the
+/// ranking often dropped it ("Jeg" gave jug/jes/jøy, never "Eg"), and it is
+/// the fix a pupil writing Nynorsk almost always wants.
+fn editor_suggestions(
+    mut ranked: Vec<String>,
+    language: &str,
+    word: &str,
+    in_dictionary: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    if language == "nn" {
+        if let Some(nn) = crate::spelling_scorer::nynorsk_form_of(&word.to_lowercase()) {
+            if in_dictionary(nn) {
+                ranked.retain(|w| w != nn);
+                ranked.insert(0, nn.to_string());
+            }
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for w in ranked {
+        let cased = crate::apply_original_initial_case(&w, word);
+        if !out.contains(&cased) {
+            out.push(cased);
+        }
+        if out.len() == 8 {
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod editor_suggestion_tests {
+    use super::editor_suggestions;
+
+    fn v(xs: &[&str]) -> Vec<String> { xs.iter().map(|s| s.to_string()).collect() }
+
+    #[test]
+    fn nynorsk_form_comes_first_in_the_typed_case() {
+        let got = editor_suggestions(v(&["jug", "jes", "eg"]), "nn", "Jeg", |_| true);
+        assert_eq!(got, v(&["Eg", "Jug", "Jes"]));
+        let got = editor_suggestions(v(&["hjelm", "her"]), "nn", "hjem", |_| true);
+        assert_eq!(got[0], "heim");
+    }
+
+    #[test]
+    fn bokmal_and_missing_forms_keep_the_ranking() {
+        assert_eq!(editor_suggestions(v(&["jug", "eg"]), "nb", "Jeg", |_| true), v(&["Jug", "Eg"]));
+        assert_eq!(editor_suggestions(v(&["hjelm"]), "nn", "hjem", |_| false), v(&["hjelm"]));
+    }
+
+    #[test]
+    fn at_most_eight() {
+        let many: Vec<String> = (0..20).map(|i| format!("w{i}")).collect();
+        assert_eq!(editor_suggestions(many, "nb", "x", |_| true).len(), 8);
+    }
 }
