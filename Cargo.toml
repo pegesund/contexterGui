@@ -84,6 +84,8 @@ libc = "0.2"
 version = "0.61"
 features = [
     "Win32_System_Com",
+    # GetStdHandle/SetStdHandle: keeps other output out of the editor's answers.
+    "Win32_System_Console",
     "Win32_System_Variant",
     "Win32_System_Ole",
     "Win32_System_LibraryLoader",

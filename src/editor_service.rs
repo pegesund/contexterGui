@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 
 const MAX_TEXT: usize = 32_768;
+/// Answer after about this long; the editor asks again for the sentences that are left.
+const STEP: std::time::Duration = std::time::Duration::from_millis(500);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -13,6 +15,9 @@ struct Request {
     language: String,
     #[serde(default)]
     text: String,
+    /// The sentences to check. The editor remembers the answers and sends only new ones.
+    #[serde(default)]
+    texts: Vec<String>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,12 +55,13 @@ impl Service {
         if !matches!(r.language.as_str(), "nb" | "nn") {
             return Err("Choose Bokmål or Nynorsk.".into());
         }
-        if r.text.encode_utf16().count() > MAX_TEXT {
+        let length = |t: &String| t.encode_utf16().count();
+        if length(&r.text) + r.texts.iter().map(length).sum::<usize>() > MAX_TEXT {
             return Err("Select at most 32768 characters.".into());
         }
         let lang = language::resolve_language(&r.language).map_err(|_| "Unsupported language")?;
         match r.op.as_str() {
-            "hello" => Ok(serde_json::json!({"version":1})),
+            "hello" => Ok(serde_json::json!({"version":2})),
             "check" => {
                 if !self.dictionaries.contains_key(&r.language) {
                     let paths = editor_paths(&*lang);
@@ -99,64 +105,18 @@ impl Service {
                     }
                 }
                 let d = &self.dictionaries[&r.language];
-                let regex = regex::Regex::new(r"[\p{L}\p{M}]+(?:['’-][\p{L}\p{M}]+)*").unwrap();
-                let mut findings = Vec::new();
-                for m in regex.find_iter(&r.text) {
-                    let word = m.as_str();
-                    let lower = word.to_lowercase();
-                    if word.chars().count() > 48
-                        || d.analyzer.dict_lookup(word).is_some()
-                        || d.analyzer.dict_lookup(&lower).is_some()
-                    {
-                        continue;
-                    }
-                    let mut candidates = crate::spelling_scorer::find_candidates_pipeline(
-                        &d.analyzer,
-                        Some(&d.fst),
-                        Some(&d.freq),
-                        &[],
-                        &HashMap::new(),
-                        &lower,
-                        &r.text,
-                        &*lang,
-                    );
-                    if let Some(model) = self.model.as_mut() {
-                        let before: String = r.text[..m.start()]
-                            .chars()
-                            .rev()
-                            .take(256)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                            .collect();
-                        let after: String = r.text[m.end()..].chars().take(256).collect();
-                        candidates = crate::spelling_scorer::bert_score_only(
-                            model,
-                            &candidates,
-                            &before.to_lowercase(),
-                            &after.to_lowercase(),
-                            &format!("{}{}{}", before, word, after),
-                        );
-                    }
-                    let suggestions = editor_suggestions(
-                        candidates.into_iter().map(|(w, _)| w).collect(),
-                        &r.language,
-                        word,
-                        |w| d.analyzer.has_word(w),
-                    );
-                    findings.push(Finding {
-                        start: r.text[..m.start()].encode_utf16().count(),
-                        length: word.encode_utf16().count(),
-                        word: word.into(),
-                        suggestions,
-                    });
-                    if findings.len() == 100 {
-                        break;
-                    }
-                }
-                Ok(serde_json::json!({"findings":findings}))
+                let model = &mut self.model;
+                let words: Vec<_> = r.texts.iter().map(|t| unknown_words(d, t)).collect();
+                Ok(in_steps(&words, |words| words.len(), |group| {
+                    spelling_findings(d, model, &*lang, &r.language, group)
+                }))
             }
             "grammar" => {
+                // Prolog holds one set of rules per process: with two, the rules loaded
+                // first were used for both languages (found 2026-12-28).
+                if self.grammar.keys().any(|loaded| *loaded != r.language) {
+                    return Err("Start a separate Spell process for the grammar of each language.".into());
+                }
                 if !self.grammar.contains_key(&r.language) {
                     let paths = editor_paths(&*lang);
                     let loaded = if !paths.prolog_rules.is_file() {
@@ -180,7 +140,9 @@ impl Service {
                     Some(Err(e)) => return Err(e.clone()),
                     None => return Err("Grammar checking is unavailable.".into()),
                 };
-                Ok(serde_json::json!({"findings": grammar_findings(checker, &r.text)}))
+                Ok(in_steps(&r.texts, |_| AT_ONCE, |group| {
+                    group.iter().map(|sentence| grammar_findings(checker, sentence)).collect()
+                }))
             }
             "speak" => {
                 if !self.tts_ready {
@@ -278,6 +240,112 @@ impl Service {
         }
     }
 }
+/// Check sentences until the time is up, at least one. `results` holds one list per
+/// checked sentence, in the order they were sent, so a long text shows its first
+/// mistakes at once and never runs into the editor's time limit. Sentences go to
+/// `check` in groups of about AT_ONCE units of work.
+fn in_steps<S, T: Serialize>(
+    sentences: &[S],
+    work: impl Fn(&S) -> usize,
+    mut check: impl FnMut(&[S]) -> Vec<Vec<T>>,
+) -> serde_json::Value {
+    let start = std::time::Instant::now();
+    let mut results = Vec::new();
+    while results.len() < sentences.len() && (results.is_empty() || start.elapsed() < STEP) {
+        let rest = &sentences[results.len()..];
+        let mut sum = 0;
+        let size = rest.iter().position(|s| { sum += work(s); sum >= AT_ONCE }).map_or(rest.len(), |i| i + 1);
+        results.extend(check(&rest[..size]));
+    }
+    serde_json::json!({"results": results})
+}
+
+/// Mistakes that are looked up at the same time, each on its own processor core.
+const AT_ONCE: usize = 4;
+
+/// A word that is not in the dictionary, with the text around it in the same
+/// sentence. The model sees that sentence only, as for Word: with 256 characters
+/// on each side, also of other sentences, one word took over 1.5 seconds.
+struct UnknownWord<'a> {
+    sentence: &'a str,
+    word: &'a str,
+    at: usize,
+}
+
+fn unknown_words<'a>(d: &Dictionary, sentence: &'a str) -> Vec<UnknownWord<'a>> {
+    static WORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(||
+        regex::Regex::new(r"[\p{L}\p{M}]+(?:['’-][\p{L}\p{M}]+)*").unwrap());
+    WORD.find_iter(sentence)
+        .filter(|m| m.as_str().chars().count() <= 48
+            && d.analyzer.dict_lookup(m.as_str()).is_none()
+            && d.analyzer.dict_lookup(&m.as_str().to_lowercase()).is_none())
+        .take(100)
+        .map(|m| UnknownWord { sentence, word: m.as_str(), at: m.start() })
+        .collect()
+}
+
+/// Find the suggestions for the words of some sentences. The candidates come from
+/// the dictionary, for several words at once; the model then ranks them one word at
+/// a time. (Several words or candidates in one model call was tried: faster, but the
+/// int8 model rounds differently in a batch, and the order of suggestions changed.)
+fn spelling_findings(
+    d: &Dictionary,
+    model: &mut Option<nostos_cognio::model::Model>,
+    lang: &dyn language::LanguageBundle,
+    code: &str,
+    sentences: &[Vec<UnknownWord>],
+) -> Vec<Vec<Finding>> {
+    let candidates = |u: &UnknownWord| {
+        crate::spelling_scorer::find_candidates_pipeline(
+            &d.analyzer,
+            Some(&d.fst),
+            Some(&d.freq),
+            &[],
+            &HashMap::new(),
+            &u.word.to_lowercase(),
+            u.sentence,
+            lang,
+        )
+    };
+    let words: Vec<&UnknownWord> = sentences.iter().flatten().collect();
+    let mut found = Vec::with_capacity(words.len());
+    for group in words.chunks(AT_ONCE) {
+        found.extend(std::thread::scope(|threads| {
+            let running: Vec<_> = group.iter().map(|&u| threads.spawn(move || candidates(u))).collect();
+            running.into_iter().map(|t| t.join().unwrap_or_default()).collect::<Vec<_>>()
+        }));
+    }
+    let mut found = found.into_iter();
+    sentences.iter().map(|words| words.iter().map(|u| {
+        let mut candidates = found.next().unwrap_or_default();
+        if let Some(model) = model.as_mut() {
+            // A pasted text without punctuation is one long "sentence".
+            let before = &u.sentence[..u.at];
+            let skip = before.char_indices().rev().nth(255).map_or(0, |(i, _)| i);
+            let before = &before[skip..];
+            let after: String = u.sentence[u.at + u.word.len()..].chars().take(256).collect();
+            candidates = crate::spelling_scorer::bert_score_only(
+                model,
+                &candidates,
+                &before.to_lowercase(),
+                &after.to_lowercase(),
+                &format!("{before}{}{after}", u.word),
+            );
+        }
+        Finding {
+            start: u.sentence[..u.at].encode_utf16().count(),
+            length: u.word.encode_utf16().count(),
+            word: u.word.into(),
+            suggestions: editor_suggestions(
+                candidates.into_iter().map(|(w, _)| w).collect(),
+                code,
+                u.word,
+                |w| d.analyzer.has_word(w),
+            ),
+        }
+    }).collect()).collect()
+}
+
 /// Run the Prolog rules per sentence and map each error back to UTF-16
 /// offsets in the editor text (the editor's own unit).
 fn grammar_findings(
@@ -400,7 +468,35 @@ fn ort_candidates() -> Vec<String> {
     }
     paths
 }
+/// The pipe for the answers. Everything else that writes to stdout goes to stderr:
+/// Prolog rules can print, and one such line in between broke the protocol
+/// ("DBG46 cop at 7", nynorsk rules, 2026-12-28). Call before Prolog is loaded.
+fn take_answer_pipe() -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        let answers = std::io::stdout().as_fd().try_clone_to_owned()?;
+        // SAFETY: both descriptors belong to this process and stay open.
+        if unsafe { libc::dup2(2, 1) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(std::fs::File::from(answers))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+        let answers = std::io::stdout().as_handle().try_clone_to_owned()?;
+        unsafe {
+            let err = GetStdHandle(STD_ERROR_HANDLE).map_err(std::io::Error::other)?;
+            SetStdHandle(STD_OUTPUT_HANDLE, err).map_err(std::io::Error::other)?;
+        }
+        Ok(std::fs::File::from(answers))
+    }
+}
+
 fn run_protocol() {
+    let Ok(mut output) = take_answer_pipe() else { return };
     let mut service = Service {
         dictionaries: HashMap::new(),
         grammar: HashMap::new(),
@@ -411,7 +507,6 @@ fn run_protocol() {
     };
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
-    let stdout = std::io::stdout();
     loop {
         let mut line = String::new();
         // Bound input before allocating/parsing arbitrary JSON. One child per editor.
@@ -429,10 +524,10 @@ fn run_protocol() {
             },
             Err(_) => serde_json::json!({"id":0,"ok":false,"error":"Invalid editor request."}),
         };
-        let mut output = stdout.lock();
-        if serde_json::to_writer(&mut output, &response).is_err()
-            || writeln!(output).is_err()
-            || output.flush().is_err()
+        // One write per answer: this is the bare pipe, without stdout's buffer.
+        let Ok(mut bytes) = serde_json::to_vec(&response) else { break };
+        bytes.push(b'\n');
+        if output.write_all(&bytes).is_err() || output.flush().is_err()
         {
             break;
         }
@@ -524,5 +619,36 @@ mod editor_suggestion_tests {
     fn at_most_eight() {
         let many: Vec<String> = (0..20).map(|i| format!("w{i}")).collect();
         assert_eq!(editor_suggestions(many, "nb", "x", |_| true).len(), 8);
+    }
+}
+
+#[cfg(test)]
+mod step_tests {
+    use super::{in_steps, AT_ONCE, STEP};
+
+    fn done(v: serde_json::Value) -> Vec<Vec<usize>> {
+        serde_json::from_value(v["results"].clone()).unwrap()
+    }
+
+    #[test]
+    fn groups_keep_the_order_and_gather_enough_work() {
+        let sentences: Vec<usize> = vec![0, 1, 0, 9, 1, 1];
+        let mut groups = Vec::new();
+        let out = done(in_steps(&sentences, |s| *s, |g| {
+            groups.push(g.to_vec());
+            g.iter().map(|s| vec![*s]).collect()
+        }));
+        assert_eq!(groups, vec![vec![0, 1, 0, 9], vec![1, 1]]);
+        assert_eq!(out.concat(), sentences);
+        assert!(done(in_steps(&[] as &[usize], |s| *s, |_| Vec::<Vec<usize>>::new())).is_empty());
+    }
+
+    #[test]
+    fn stops_when_the_time_is_up_but_always_gets_further() {
+        let out = done(in_steps(&[1usize, 2, 3], |_| AT_ONCE, |g| {
+            std::thread::sleep(STEP);
+            g.iter().map(|s| vec![*s]).collect()
+        }));
+        assert_eq!(out, vec![vec![1]]);
     }
 }

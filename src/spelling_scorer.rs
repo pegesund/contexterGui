@@ -1079,6 +1079,21 @@ pub fn sentence_score(model: &mut Model, sentence: &str, target: &str) -> f32 {
 ///   - Mask "itter": "Katten s <mask> på stolen" → logit for "itter"
 ///   - Sum both → total score for "sitter"
 pub fn subword_score(model: &mut Model, sentence: &str, candidate: &str) -> f32 {
+    subword_score_reusing(model, sentence, candidate, &mut HashMap::new())
+}
+
+/// Model answers by masked sentence and mask position, for one misspelled word.
+type MaskedAnswers = HashMap<(Vec<u32>, usize), Vec<f32>>;
+
+/// `subword_score`, but the model is asked only once about the same masked
+/// sentence. All candidates of one token give the same one ("Jeg liker <mask>."),
+/// so most of the 20 questions per word were repeats. The scores are the same.
+fn subword_score_reusing(
+    model: &mut Model,
+    sentence: &str,
+    candidate: &str,
+    answers: &mut MaskedAnswers,
+) -> f32 {
     // Tokenize full sentence to get token IDs and find candidate position
     let enc = match model.tokenizer.encode(sentence.to_string(), false) {
         Ok(e) => e,
@@ -1170,10 +1185,13 @@ pub fn subword_score(model: &mut Model, sentence: &str, candidate: &str) -> f32 
         if pos >= full_ids.len() { break; }
         let mut masked = full_ids.clone();
         masked[pos] = mask_id;
-        if let Ok((logits, _)) = model.forward_ids(&masked, pos) {
-            total += logits[cand_ids[k] as usize];
-            scored += 1;
+        let key = (masked, pos);
+        if !answers.contains_key(&key) {
+            let Ok((logits, _)) = model.forward_ids(&key.0, pos) else { continue };
+            answers.insert(key.clone(), logits);
         }
+        total += answers[&key][cand_ids[k] as usize];
+        scored += 1;
     }
     if scored == 0 { return f32::NEG_INFINITY; }
     total / scored as f32
@@ -1247,13 +1265,14 @@ pub fn bert_score_only(
         } else {
             all_cands.first().map(|c| c.to_lowercase()).unwrap_or_default()
         };
+        let mut answers = MaskedAnswers::new();
         let mut reranked: Vec<(String, f32)> = top_set.iter().map(|candidate| {
             let corrected_sent = if let Some(pos) = sentence_cased.to_lowercase().find(&word_lower) {
                 format!("{}{}{}", &sentence_cased[..pos], candidate, &sentence_cased[pos + word_lower.len()..])
             } else {
                 format!("{}{}{}", context_before, candidate, context_after)
             };
-            let sent_score = subword_score(model, &corrected_sent, candidate);
+            let sent_score = subword_score_reusing(model, &corrected_sent, candidate, &mut answers);
             let ortho = ortho_map.get(candidate.as_str()).copied().unwrap_or(0.5);
             (candidate.clone(), sent_score * ortho.sqrt())
         }).collect();
@@ -1444,13 +1463,14 @@ pub fn score_and_rerank(
             all_cands.first().map(|c| c.to_lowercase()).unwrap_or_default()
         };
         let weighted_map: HashMap<String, f32> = weighted.iter().cloned().collect();
+        let mut answers = MaskedAnswers::new();
         let mut reranked: Vec<(String, f32)> = top_set.iter().map(|candidate| {
             let corrected_sent = if let Some(pos) = sentence_cased.to_lowercase().find(&word_lower) {
                 format!("{}{}{}", &sentence_cased[..pos], candidate, &sentence_cased[pos + word_lower.len()..])
             } else {
                 format!("{}{}{}", context_before, candidate, context_after)
             };
-            let sent_score = subword_score(model, &corrected_sent, candidate);
+            let sent_score = subword_score_reusing(model, &corrected_sent, candidate, &mut answers);
             let ortho = ortho_map.get(candidate.as_str()).copied().unwrap_or(0.5);
             let eff = if grammar_suggested.contains(candidate) { 1.0 } else { ortho };
             (candidate.clone(), sent_score * eff.sqrt())

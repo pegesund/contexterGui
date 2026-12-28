@@ -9,6 +9,7 @@
 pub mod logging;
 
 mod editor_service;
+mod apply_suggestion;
 mod bert_worker;
 mod bridge;
 mod cpu_check;
@@ -3394,6 +3395,17 @@ struct PendingSpellingGrammar {
     route_key: String,
 }
 
+/// Grammar errors of one checked sentence, on their way to the error list.
+struct HeldGrammar {
+    sentence: String,
+    paragraph_id: String,
+    doc_offset: usize,
+    route_key: String,
+    errors: Vec<GrammarError>,
+    /// They had to wait for the spelling check of a known word.
+    waited: bool,
+}
+
 /// Pending consonant confusion BERT scoring
 struct PendingConsonantBert {
     request_id: bert_worker::RequestId,
@@ -3677,6 +3689,7 @@ struct ContextApp {
     pending_grammar_bert: Vec<PendingGrammarBert>,
     /// Pending async BERT scoring for consonant confusion
     pending_consonant_bert: Vec<PendingConsonantBert>,
+    held_grammar: Vec<HeldGrammar>,
     /// Successful Spell replacements awaiting their short-lived bridge echo.
     recent_spell_replacements: Vec<RecentSpellReplacement>,
     /// Pending async grammar-filter refinement (post-BERT spelling)
@@ -4631,6 +4644,7 @@ impl ContextApp {
             pending_spelling_bert: Vec::new(),
             pending_grammar_bert: Vec::new(),
             pending_consonant_bert: Vec::new(),
+            held_grammar: Vec::new(),
             recent_spell_replacements: Vec::new(),
             pending_spelling_grammar: Vec::new(),
             suggestion_window: None,
@@ -5944,6 +5958,7 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
                 }
             }
         }
+        self.release_held_grammar();
         // Intentionally NO periodic repaint here. BERT results either land
         // before the user looks at the popup (the common case) or the next
         // user interaction (hover, click, focus) triggers a render naturally.
@@ -8569,6 +8584,204 @@ self.grammar_queue.clear();
     }
 
     /// Poll grammar actor for results and create WritingErrors.
+    /// Show the grammar errors that are not waiting for a spelling check any
+    /// more.
+    ///
+    /// A known word can have a spelling variant ("lese" / "lesse"), and BERT is
+    /// asked which one fits. Spelling comes first, so the grammar errors of that
+    /// sentence wait for the answer. When the word was right they are shown;
+    /// when it was a spelling error they are dropped, and the sentence is
+    /// checked again after the correction.
+    fn release_held_grammar(&mut self) {
+        if self.held_grammar.is_empty() {
+            return;
+        }
+        let pending = &self.pending_consonant_bert;
+        let (waiting, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held_grammar)
+            .into_iter()
+            .partition(|h| pending.iter().any(|p| same_sentence_occurrence(
+                &p.paragraph_id, &p.sentence_ctx, p.doc_offset,
+                &h.paragraph_id, &h.sentence, h.doc_offset,
+            )));
+        self.held_grammar = waiting;
+
+        for held in ready {
+            if held.waited {
+                if !async_response_matches_active_route(&self.manager.active_route_key, &held.route_key)
+                    || !self.held_sentence_is_current(&held)
+                {
+                    // The cache entry stays pending, so the sentence is checked
+                    // again when the pupil comes back to it.
+                    log!("Held grammar errors dropped, the text has changed: '{}'", trunc(&held.sentence, 50));
+                    continue;
+                }
+                let ck = sentence_cache_key_for_language(self.language.code(), &held.sentence);
+                if let Some(entry) = self.sentence_cache.entries.get_mut(&ck) {
+                    entry.pending = entry.pending.saturating_sub(1);
+                }
+                let has_spelling_error = self.writing_errors.iter().any(|e| {
+                    matches!(e.category, ErrorCategory::Spelling)
+                        && !e.ignored
+                        && same_sentence_occurrence(
+                            &e.paragraph_id, &e.sentence_context, e.doc_offset,
+                            &held.paragraph_id, &held.sentence, held.doc_offset,
+                        )
+                });
+                if has_spelling_error {
+                    log!("Skipping grammar errors until spelling is resolved: '{}'", trunc(&held.sentence, 60));
+                    continue;
+                }
+            }
+            self.show_grammar_errors(&held);
+        }
+    }
+
+    /// Is the sentence still in the text it was checked in?
+    fn held_sentence_is_current(&self, held: &HeldGrammar) -> bool {
+        if held.paragraph_id.is_empty() {
+            return normalized_contains_sentence(&self.last_doc_text, &held.sentence);
+        }
+        let hash = grammar_response_sentence_hash(&held.paragraph_id, &held.sentence, held.doc_offset);
+        self.paragraph_sentence_hashes
+            .get(&held.paragraph_id)
+            .map_or(false, |hashes| hashes.contains(&hash))
+    }
+
+    /// Add the grammar errors of one sentence to the list, the sentence cache
+    /// and the document's underlines.
+    fn show_grammar_errors(&mut self, resp: &HeldGrammar) {
+        let mut cache_dirty = false;
+        for ge in &resp.errors {
+            log!("  Grammar error: '{}' → '{}' ({})", ge.word, ge.suggestion, ge.rule_name);
+        }
+
+        let mut errors_with_suggestions: Vec<_> = resp.errors.iter()
+            .filter(|e| !e.suggestion.is_empty())
+            .collect();
+        // The first one is what the pupil gets with one click.
+        let found: Vec<(&str, usize)> = resp.errors.iter()
+            .map(|e| (e.rule_name.as_str(), e.position))
+            .collect();
+        errors_with_suggestions.sort_by_key(|e| {
+            apply_suggestion::article_waits_for_split_word(&e.rule_name, e.position, &found)
+        });
+
+        if !errors_with_suggestions.is_empty() {
+            for (i, ge) in errors_with_suggestions.iter().enumerate() {
+                let first_alt = ge.suggestion.split('|').next().unwrap_or(&ge.suggestion);
+                // Joins or swaps two words, removes a word or takes a whole
+                // sentence when the suggestion asks for it.
+                let Some(mut corrected) = apply_suggestion::apply_suggestion(
+                    &resp.sentence, &ge.rule_name, &ge.word, ge.position, first_alt,
+                ) else {
+                    log!("  Grammar fix skipped: '{}' is not in the sentence [{}]", ge.word, ge.rule_name);
+                    continue;
+                };
+                // When article gender changes (en↔et), also fix adjective agreement.
+                // Dispatched through the language trait so the actual articles
+                // and rules come from the active LanguageBundle (Bokmål here;
+                // Nynorsk and other languages override the trait method).
+                if ge.rule_name.contains("kjoenn") || ge.rule_name.contains("kjønn") {
+                    let adjusted = self.language.fix_adjective_agreement(&corrected);
+                    let has_reading = |word: &str, pos: mtag::types::Pos| {
+                        self.analyzer.as_ref()
+                            .and_then(|a| a.dict_lookup(word))
+                            .map_or(false, |readings| readings.iter().any(|r| r.pos == pos))
+                    };
+                    corrected = apply_suggestion::keep_adjective_changes(
+                        &corrected,
+                        &adjusted,
+                        |w| has_reading(w, mtag::types::Pos::Adj),
+                        |w| has_reading(w, mtag::types::Pos::Subst),
+                    );
+                }
+                if corrected.trim() == resp.sentence.trim() {
+                    continue;
+                }
+                let display_alt = apply_suggestion::display_suggestion(first_alt);
+                log!("  Grammar fix: '{}' → '{}' [{}]", ge.word, display_alt, ge.rule_name);
+                let explanation = format!("«{}» → «{}»: {}", ge.word, display_alt, ge.explanation);
+                self.writing_errors.push(WritingError {
+                    category: ErrorCategory::Grammar,
+                    word: resp.sentence.to_string(),
+                    suggestion: corrected.clone(),
+                    explanation: explanation.clone(),
+                    rule_name: ge.rule_name.clone(),
+                    sentence_context: resp.sentence.to_string(),
+                    doc_offset: resp.doc_offset,
+                    position: i,
+                    ignored: false,
+                    word_doc_start: 0, word_doc_end: 0, underlined: false, pinned: false, paragraph_id: resp.paragraph_id.clone(), error_word: ge.word.clone(), top_candidates: vec![],
+                });
+                // Sentence cache: grammar verdict is final at push time.
+                let ck = sentence_cache_key_for_language(self.language.code(), &resp.sentence);
+                if self.sentence_cache.entries.len() < SENTENCE_CACHE_CAP
+                    || self.sentence_cache.entries.contains_key(&ck)
+                {
+                    let entry = self.sentence_cache.entries.entry(ck).or_default();
+                    entry.errors.retain(|x| !(x.is_grammar
+                        && x.rule_name == ge.rule_name && x.error_word == ge.word));
+                    entry.errors.push(CachedSentenceError {
+                        is_grammar: true,
+                        word: resp.sentence.to_string(),
+                        suggestion: corrected,
+                        explanation,
+                        rule_name: ge.rule_name.clone(),
+                        error_word: ge.word.clone(),
+                        position: i,
+                        top_candidates: vec![],
+                    });
+                    cache_dirty = true;
+                }
+                // Blue underline for grammar errors
+                for b in &self.manager.bridges {
+                    b.underline_word(&ge.word, &resp.paragraph_id, "#0000FF");
+                }
+            }
+        } else {
+            let first = &resp.errors[0];
+            log!("  Flagging without correction: '{}' ({})", first.word, first.rule_name);
+            self.writing_errors.push(WritingError {
+                category: ErrorCategory::Grammar,
+                word: resp.sentence.to_string(),
+                suggestion: String::new(),
+                explanation: first.explanation.clone(),
+                rule_name: first.rule_name.clone(),
+                sentence_context: resp.sentence.to_string(),
+                doc_offset: resp.doc_offset,
+                position: 0,
+                ignored: false,
+                word_doc_start: 0, word_doc_end: 0, underlined: false, pinned: false, paragraph_id: resp.paragraph_id.clone(), error_word: first.word.clone(), top_candidates: vec![],
+            });
+            let ck = sentence_cache_key_for_language(self.language.code(), &resp.sentence);
+            if self.sentence_cache.entries.len() < SENTENCE_CACHE_CAP
+                || self.sentence_cache.entries.contains_key(&ck)
+            {
+                let entry = self.sentence_cache.entries.entry(ck).or_default();
+                entry.errors.retain(|x| !(x.is_grammar
+                    && x.rule_name == first.rule_name && x.error_word == first.word));
+                entry.errors.push(CachedSentenceError {
+                    is_grammar: true,
+                    word: resp.sentence.to_string(),
+                    suggestion: String::new(),
+                    explanation: first.explanation.clone(),
+                    rule_name: first.rule_name.clone(),
+                    error_word: first.word.clone(),
+                    position: 0,
+                    top_candidates: vec![],
+                });
+                cache_dirty = true;
+            }
+            // Blue underline for grammar errors without suggestions too
+            for b in &self.manager.bridges {
+                b.underline_word(&first.word, &resp.paragraph_id, "#0000FF");
+            }
+        }
+        if cache_dirty {
+            save_sentence_cache(&self.sentence_cache);
+        }
+    }
+
     fn poll_grammar_responses(&mut self) {
         let t_poll_start = Instant::now();
 
@@ -8682,11 +8895,16 @@ self.grammar_queue.clear();
             if self.sentence_cache.entries.len() < SENTENCE_CACHE_CAP
                 || self.sentence_cache.entries.contains_key(&ck_resp)
             {
-                let entry = self.sentence_cache.entries.entry(ck_resp).or_default();
+                let entry = self.sentence_cache.entries.entry(ck_resp.clone()).or_default();
                 entry.errors.clear();
                 entry.pending = 0;
                 cache_dirty = true;
             }
+
+            self.held_grammar.retain(|h| !same_sentence_occurrence(
+                &h.paragraph_id, &h.sentence, h.doc_offset,
+                &resp.paragraph_id, &resp.sentence, resp.doc_offset,
+            ));
 
             let mut added_casing_error = false;
             let mut added_known_variant_check = false;
@@ -8831,7 +9049,7 @@ self.grammar_queue.clear();
             let has_actionable_unknown_words = resp.unknown_words.iter().any(|unk| {
                 self.should_surface_unknown_spelling_word(&unk.word, &resp.sentence)
             });
-            if (has_actionable_unknown_words || added_casing_error || added_known_variant_check) && !resp.errors.is_empty() {
+            if (has_actionable_unknown_words || added_casing_error) && !resp.errors.is_empty() {
                 log!(
                     "Skipping grammar errors until spelling is resolved: '{}' (errors={} unknown={})",
                     trunc(&resp.sentence, 60),
@@ -8846,123 +9064,23 @@ self.grammar_queue.clear();
                 && sentence_complete
                 && !has_actionable_unknown_words
                 && !added_casing_error
-                && !added_known_variant_check
             {
-                for ge in &resp.errors {
-                    log!("  Grammar error: '{}' → '{}' ({})", ge.word, ge.suggestion, ge.rule_name);
-                }
-
-                // Sentinel that grammar rules can use as their suggestion to mean
-                // "delete this word entirely" — handled below by routing through
-                // remove_word_from_sentence instead of replace_word_at_position.
-                // Used by Prolog rules like infinitivsmerke_presens where the
-                // correction is to remove a stray «å», not to replace a word.
-                const DELETE_SENTINEL: &str = "<DELETE>";
-
-                let errors_with_suggestions: Vec<_> = resp.errors.iter()
-                    .filter(|e| !e.suggestion.is_empty())
-                    .collect();
-
-                if !errors_with_suggestions.is_empty() {
-                    for (i, ge) in errors_with_suggestions.iter().enumerate() {
-                        let first_alt = ge.suggestion.split('|').next().unwrap_or(&ge.suggestion);
-                        let mut corrected = if first_alt == DELETE_SENTINEL {
-                            remove_word_from_sentence(&resp.sentence, &ge.word)
-                        } else {
-                            replace_word_at_position(&resp.sentence, &ge.word, first_alt)
-                        };
-                        // When article gender changes (en↔et), also fix adjective agreement.
-                        // Dispatched through the language trait so the actual articles
-                        // and rules come from the active LanguageBundle (Bokmål here;
-                        // Nynorsk and other languages override the trait method).
-                        if ge.rule_name.contains("kjoenn") || ge.rule_name.contains("kjønn") {
-                            corrected = self.language.fix_adjective_agreement(&corrected);
-                        }
-                        if corrected.trim() == resp.sentence.trim() {
-                            continue;
-                        }
-                        // For user-facing text, render <DELETE> as the empty string
-                        // (or "" with quotes) so the explanation reads cleanly.
-                        let display_alt = if first_alt == DELETE_SENTINEL { "" } else { first_alt };
-                        log!("  Grammar fix: '{}' → '{}' [{}]", ge.word, display_alt, ge.rule_name);
-                        let explanation = format!("«{}» → «{}»: {}", ge.word, display_alt, ge.explanation);
-                        self.writing_errors.push(WritingError {
-                            category: ErrorCategory::Grammar,
-                            word: resp.sentence.to_string(),
-                            suggestion: corrected.clone(),
-                            explanation: explanation.clone(),
-                            rule_name: ge.rule_name.clone(),
-                            sentence_context: resp.sentence.to_string(),
-                            doc_offset: resp.doc_offset,
-                            position: i,
-                            ignored: false,
-                            word_doc_start: 0, word_doc_end: 0, underlined: false, pinned: false, paragraph_id: resp.paragraph_id.clone(), error_word: ge.word.clone(), top_candidates: vec![],
-                        });
-                        // Sentence cache: grammar verdict is final at push time.
-                        // (Direct field access — `actor` holds a borrow of self.)
-                        let ck = sentence_cache_key_for_language(self.language.code(), &resp.sentence);
-                        if self.sentence_cache.entries.len() < SENTENCE_CACHE_CAP
-                            || self.sentence_cache.entries.contains_key(&ck)
-                        {
-                            let entry = self.sentence_cache.entries.entry(ck).or_default();
-                            entry.errors.retain(|x| !(x.is_grammar
-                                && x.rule_name == ge.rule_name && x.error_word == ge.word));
-                            entry.errors.push(CachedSentenceError {
-                                is_grammar: true,
-                                word: resp.sentence.to_string(),
-                                suggestion: corrected,
-                                explanation,
-                                rule_name: ge.rule_name.clone(),
-                                error_word: ge.word.clone(),
-                                position: i,
-                                top_candidates: vec![],
-                            });
-                            cache_dirty = true;
-                        }
-                        // Blue underline for grammar errors
-                        for b in &self.manager.bridges {
-                            b.underline_word(&ge.word, &resp.paragraph_id, "#0000FF");
-                        }
-                    }
-                } else {
-                    let first = &resp.errors[0];
-                    log!("  Flagging without correction: '{}' ({})", first.word, first.rule_name);
-                    self.writing_errors.push(WritingError {
-                        category: ErrorCategory::Grammar,
-                        word: resp.sentence.to_string(),
-                        suggestion: String::new(),
-                        explanation: first.explanation.clone(),
-                        rule_name: first.rule_name.clone(),
-                        sentence_context: resp.sentence.to_string(),
-                        doc_offset: resp.doc_offset,
-                        position: 0,
-                        ignored: false,
-                        word_doc_start: 0, word_doc_end: 0, underlined: false, pinned: false, paragraph_id: resp.paragraph_id.clone(), error_word: first.word.clone(), top_candidates: vec![],
-                    });
-                    let ck = sentence_cache_key_for_language(self.language.code(), &resp.sentence);
-                    if self.sentence_cache.entries.len() < SENTENCE_CACHE_CAP
-                        || self.sentence_cache.entries.contains_key(&ck)
-                    {
-                        let entry = self.sentence_cache.entries.entry(ck).or_default();
-                        entry.errors.retain(|x| !(x.is_grammar
-                            && x.rule_name == first.rule_name && x.error_word == first.word));
-                        entry.errors.push(CachedSentenceError {
-                            is_grammar: true,
-                            word: resp.sentence.to_string(),
-                            suggestion: String::new(),
-                            explanation: first.explanation.clone(),
-                            rule_name: first.rule_name.clone(),
-                            error_word: first.word.clone(),
-                            position: 0,
-                            top_candidates: vec![],
-                        });
-                        cache_dirty = true;
-                    }
-                    // Blue underline for grammar errors without suggestions too
-                    for b in &self.manager.bridges {
-                        b.underline_word(&first.word, &resp.paragraph_id, "#0000FF");
+                // Shown after the loop. When a known word is still being
+                // compared with its spelling variants, they wait for that
+                // answer (see release_held_grammar).
+                if added_known_variant_check {
+                    if let Some(entry) = self.sentence_cache.entries.get_mut(&ck_resp) {
+                        entry.pending += 1;
                     }
                 }
+                self.held_grammar.push(HeldGrammar {
+                    sentence: resp.sentence.clone(),
+                    paragraph_id: resp.paragraph_id.clone(),
+                    doc_offset: resp.doc_offset,
+                    route_key: resp.route_key.clone(),
+                    errors: resp.errors.clone(),
+                    waited: added_known_variant_check,
+                });
             }
 
             // Handle unknown words (spelling errors) — from check_sentence_full.
@@ -9115,6 +9233,7 @@ self.grammar_queue.clear();
         for (word, variants, sentence, paragraph_id, doc_offset) in known_variant_checks_to_send {
             self.send_consonant_bert(&word, variants, &sentence, &paragraph_id, doc_offset);
         }
+        self.release_held_grammar();
 
         let user_dict_words_snapshot: Vec<String> = self.user_dict.as_ref()
             .map(|ud| ud.list_words()).unwrap_or_default();
@@ -13442,98 +13561,58 @@ impl eframe::App for ContextApp {
                                     // in green right after. Short "fordi" line.
                                     // "Vis mer" toggles the full detailed view.
                                     // --------------------------------------------------
-                                    // Compute the replacement WORD (not the whole corrected
-                                    // sentence). `suggestion` here is often the full corrected
-                                    // sentence for grammar rules — we align it with the original
-                                    // by finding the word at the same whitespace-index as
-                                    // `error_word`, which yields the single replacement token.
-                                    let replacement_word: String = (|| {
-                                        // If suggestion looks like a single token (no whitespace),
-                                        // use it directly.
-                                        if !suggestion.trim().contains(char::is_whitespace) {
-                                            return suggestion.trim().to_string();
-                                        }
-                                        // Otherwise diff word-by-word.
-                                        let orig_words: Vec<&str> = sentence.split_whitespace().collect();
-                                        let corr_words: Vec<&str> = suggestion.split_whitespace().collect();
-                                        // Find the index of error_word in the original.
-                                        let err_lower = error_word.to_lowercase();
-                                        let idx = orig_words.iter().position(|w| {
-                                            let stripped: String = w.chars().filter(|c| c.is_alphanumeric() || *c == '\u{00ab}' || *c == '\u{00bb}' || matches!(*c, 'æ'|'ø'|'å'|'Æ'|'Ø'|'Å')).collect();
-                                            stripped.to_lowercase() == err_lower
-                                        });
-                                        match idx {
-                                            Some(i) if i < corr_words.len() => corr_words[i].trim_matches(|c: char| c.is_ascii_punctuation()).to_string(),
-                                            _ => {
-                                                // Fallback: return first word that differs.
-                                                for (i, ow) in orig_words.iter().enumerate() {
-                                                    if let Some(cw) = corr_words.get(i) {
-                                                        if ow.to_lowercase() != cw.to_lowercase() {
-                                                            return cw.trim_matches(|c: char| c.is_ascii_punctuation()).to_string();
-                                                        }
-                                                    }
-                                                }
-                                                suggestion.clone()
-                                            }
-                                        }
-                                    })();
+                                    // `suggestion` is the whole corrected sentence. Show only
+                                    // the words that differ, exactly as the text will change.
+                                    let change = if rule_name == "llm_correction" || suggestion.is_empty() {
+                                        None
+                                    } else {
+                                        apply_suggestion::change_between(&sentence, &suggestion)
+                                    };
 
-                                    if rule_name != "llm_correction"
-                                        && !replacement_word.is_empty()
-                                        && !error_word.is_empty()
-                                    {
+                                    if let Some(change) = change {
                                         ui.add_space(8.0);
                                         let sentence_size = 18.0 * s;
                                         ui.horizontal_wrapped(|ui| {
-                                            let err_lower = error_word.to_lowercase();
-                                            let sent_lower = sentence.to_lowercase();
-                                            match sent_lower.find(&err_lower) {
-                                                Some(pos) => {
-                                                    let before = &sentence[..pos];
-                                                    let word_slice = &sentence[pos..pos + error_word.len()];
-                                                    let after = &sentence[pos + error_word.len()..];
-                                                    if !before.is_empty() {
-                                                        ui.label(egui::RichText::new(before)
-                                                            .size(sentence_size)
-                                                            .color(popup_theme.text));
-                                                    }
-                                                    ui.label(egui::RichText::new(word_slice)
-                                                        .size(sentence_size)
-                                                        .strikethrough()
-                                                        .color(popup_theme.err));
-                                                    ui.add_space(2.0);
-                                                    ui.label(egui::RichText::new(&replacement_word)
-                                                        .size(sentence_size)
-                                                        .strong()
-                                                        .color(popup_theme.ok));
-                                                    if !after.is_empty() {
-                                                        ui.label(egui::RichText::new(after)
-                                                            .size(sentence_size)
-                                                            .color(popup_theme.text));
-                                                    }
-                                                }
-                                                None => {
-                                                    ui.label(egui::RichText::new(&sentence)
-                                                        .size(sentence_size)
-                                                        .color(popup_theme.text));
-                                                }
+                                            if !change.before.is_empty() {
+                                                ui.label(egui::RichText::new(&change.before)
+                                                    .size(sentence_size)
+                                                    .color(popup_theme.text));
+                                            }
+                                            if !change.removed.is_empty() {
+                                                ui.label(egui::RichText::new(&change.removed)
+                                                    .size(sentence_size)
+                                                    .strikethrough()
+                                                    .color(popup_theme.err));
+                                            }
+                                            if !change.added.is_empty() {
+                                                ui.label(egui::RichText::new(&change.added)
+                                                    .size(sentence_size)
+                                                    .strong()
+                                                    .color(popup_theme.ok));
+                                            }
+                                            if !change.after.is_empty() {
+                                                ui.label(egui::RichText::new(&change.after)
+                                                    .size(sentence_size)
+                                                    .color(popup_theme.text));
                                             }
                                         });
                                         ui.add_space(14.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(egui::RichText::new(&error_word)
-                                                .size(16.0 * s)
-                                                .strong()
-                                                .strikethrough()
-                                                .color(popup_theme.err));
-                                            ui.label(egui::RichText::new("▶")
-                                                .size(14.0 * s)
-                                                .color(popup_theme.muted));
-                                            ui.label(egui::RichText::new(&replacement_word)
-                                                .size(16.0 * s)
-                                                .strong()
-                                                .color(popup_theme.ok));
-                                        });
+                                        if !change.removed.is_empty() && !change.added.is_empty() {
+                                            ui.horizontal(|ui| {
+                                                ui.label(egui::RichText::new(&change.removed)
+                                                    .size(16.0 * s)
+                                                    .strong()
+                                                    .strikethrough()
+                                                    .color(popup_theme.err));
+                                                ui.label(egui::RichText::new("▶")
+                                                    .size(14.0 * s)
+                                                    .color(popup_theme.muted));
+                                                ui.label(egui::RichText::new(&change.added)
+                                                    .size(16.0 * s)
+                                                    .strong()
+                                                    .color(popup_theme.ok));
+                                            });
+                                        }
                                         ui.add_space(8.0);
                                         // Toggle to reveal the old detailed view
                                         if ui.selectable_label(
