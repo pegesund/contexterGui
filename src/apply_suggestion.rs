@@ -190,6 +190,99 @@ fn remove_piece(sentence: &str, pieces: &[Piece], at: usize) -> String {
     }
 }
 
+/// Which part of the sentence a correction changes, for the preview.
+#[derive(Debug, PartialEq)]
+pub struct Change {
+    pub before: String,
+    pub removed: String,
+    pub added: String,
+    pub after: String,
+}
+
+/// The words that differ between the sentence and its correction, with the
+/// equal text around them. `None` when nothing changes.
+pub fn change_between(sentence: &str, corrected: &str) -> Option<Change> {
+    let (old, new) = (pieces(sentence), pieces(corrected));
+    let old_text = |i: usize| &sentence[old[i].start..old[i].end];
+    let new_text = |i: usize| &corrected[new[i].start..new[i].end];
+    let shorter = old.len().min(new.len());
+    let first = (0..shorter).take_while(|&i| old_text(i) == new_text(i)).count();
+    if first == old.len() && first == new.len() {
+        return None;
+    }
+    let same_end = (0..shorter - first)
+        .take_while(|&i| old_text(old.len() - 1 - i) == new_text(new.len() - 1 - i))
+        .count();
+    let part = |text: &str, p: &[Piece]| {
+        let end = p.len() - same_end;
+        if first == end { String::new() } else { text[p[first].start..p[end - 1].end].to_string() }
+    };
+    let mut removed = part(sentence, &old);
+    let mut added = part(corrected, &new);
+    let mut after = (old.len() - same_end..old.len()).map(old_text).collect::<Vec<_>>().join(" ");
+    // The full stop is not a part of the change: "hver andre." → "hverandre."
+    let mut end_punctuation = String::new();
+    while let (Some(a), Some(b)) = (removed.chars().last(), added.chars().last()) {
+        if a != b || !is_punct(a) {
+            break;
+        }
+        removed.pop();
+        added.pop();
+        end_punctuation.insert(0, a);
+    }
+    if !end_punctuation.is_empty() {
+        after = if after.is_empty() { end_punctuation } else { format!("{end_punctuation} {after}") };
+    }
+    Some(Change {
+        before: (0..first).map(old_text).collect::<Vec<_>>().join(" "),
+        removed,
+        added,
+        after,
+    })
+}
+
+/// `adjusted` is `sentence` with adjective endings changed to fit the article
+/// ("et fin hus" → "et fint hus"). It is made without a dictionary and also
+/// changes other words ("et glass vegg" → "et glasst vegg"), so keep only the
+/// changes from one adjective form to another in front of a noun.
+pub fn keep_adjective_changes(
+    sentence: &str,
+    adjusted: &str,
+    is_adjective: impl Fn(&str) -> bool,
+    is_noun: impl Fn(&str) -> bool,
+) -> String {
+    let (old, new) = (pieces(sentence), pieces(adjusted));
+    if old.len() != new.len() {
+        return sentence.to_string();
+    }
+    let mut result = String::new();
+    let mut copied = 0;
+    for i in 0..old.len() {
+        let was = &sentence[old[i].word_start..old[i].word_end];
+        let now = &adjusted[new[i].word_start..new[i].word_end];
+        let before_noun = old.get(i + 1)
+            .map_or(false, |n| is_noun(&sentence[n.word_start..n.word_end]));
+        if was.to_lowercase() != now.to_lowercase() && before_noun && is_adjective(was) && is_adjective(now) {
+            result.push_str(&sentence[copied..old[i].word_start]);
+            result.push_str(now);
+            copied = old[i].word_end;
+        }
+    }
+    result.push_str(&sentence[copied..]);
+    result
+}
+
+/// "en glass vegg" is reported twice: "en" does not fit "glass", and "glass
+/// vegg" is one word. Only the second is the real mistake, so the article comes
+/// after a split word that stands right behind it (also with an adjective
+/// between them).
+pub fn article_waits_for_split_word(rule: &str, position: usize, others: &[(&str, usize)]) -> bool {
+    rule == "artikkel_kjoenn"
+        && others.iter().any(|&(other, at)| {
+            other == "saerskrivingsfeil" && at > position && at <= position + 2
+        })
+}
+
 /// The suggestion as shown to the pupil.
 pub fn display_suggestion(suggestion: &str) -> &str {
     if suggestion == DELETE_SENTINEL {
@@ -288,5 +381,42 @@ mod tests {
         assert_eq!(fix("Gjerne vi går.", "gjerne", 0, "FULL:Vi går gjerne."), "Vi går gjerne.");
         assert_eq!(display_suggestion("FULL:Vi går gjerne."), "Vi går gjerne.");
         assert_eq!(display_suggestion(DELETE_SENTINEL), "");
+    }
+
+    fn change(sentence: &str, corrected: &str) -> [String; 4] {
+        let c = change_between(sentence, corrected).expect("something changes");
+        [c.before, c.removed, c.added, c.after]
+    }
+
+    #[test]
+    fn preview_shows_the_words_that_change() {
+        assert_eq!(change("I går vi gikk på kino.", "I går gikk vi på kino."), ["I går", "vi gikk", "gikk vi", "på kino."]);
+        assert_eq!(change("Det var så kaldt så vi frøs.", "Det var så kaldt at vi frøs."), ["Det var så kaldt", "så", "at", "vi frøs."]);
+        assert_eq!(change("Vi hjelper hver andre.", "Vi hjelper hverandre."), ["Vi hjelper", "hver andre", "hverandre", "."]);
+        assert_eq!(change("Hvilken barn er ditt?", "Hvilket barn er ditt?"), ["", "Hvilken", "Hvilket", "barn er ditt?"]);
+        assert_eq!(change("Hun har en fin hus.", "Hun har et fint hus."), ["Hun har", "en fin", "et fint", "hus."]);
+        assert_eq!(change("Eg kom fordi at det regna.", "Eg kom fordi det regna."), ["Eg kom fordi", "at", "", "det regna."]);
+        assert_eq!(change("Vi prøver gjøre det", "Vi prøver å gjøre det"), ["Vi prøver", "", "å", "gjøre det"]);
+        assert_eq!(change("Han kom kom.", "Han kom."), ["Han", "kom", "", "kom."]);
+        assert_eq!(change_between("Likt.", "Likt."), None);
+    }
+
+    #[test]
+    fn only_adjectives_get_a_new_ending() {
+        let adjective = |w: &str| ["fin", "fint", "hel", "helt", "ny"].contains(&w.to_lowercase().as_str());
+        let noun = |w: &str| ["hus", "vegg", "bil"].contains(&w);
+        let keep = |a: &str, b: &str| keep_adjective_changes(a, b, adjective, noun);
+        assert_eq!(keep("Hun har et  fin hus.", "Hun har et fint hus."), "Hun har et  fint hus.");
+        assert_eq!(keep("Vi kjøpte et glass vegg i går.", "Vi kjøpte et glasst vegg i går."), "Vi kjøpte et glass vegg i går.");
+        // "helt" stands to "ny" here.
+        assert_eq!(keep("Han har en helt ny bil.", "Han har en hel ny bil."), "Han har en helt ny bil.");
+    }
+
+    #[test]
+    fn split_word_comes_before_the_article() {
+        let errors = [("artikkel_kjoenn", 2), ("saerskrivingsfeil", 3)];
+        assert!(article_waits_for_split_word("artikkel_kjoenn", 2, &errors));
+        assert!(!article_waits_for_split_word("saerskrivingsfeil", 3, &errors));
+        assert!(!article_waits_for_split_word("artikkel_kjoenn", 5, &errors));
     }
 }

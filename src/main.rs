@@ -8654,9 +8654,16 @@ self.grammar_queue.clear();
             log!("  Grammar error: '{}' → '{}' ({})", ge.word, ge.suggestion, ge.rule_name);
         }
 
-        let errors_with_suggestions: Vec<_> = resp.errors.iter()
+        let mut errors_with_suggestions: Vec<_> = resp.errors.iter()
             .filter(|e| !e.suggestion.is_empty())
             .collect();
+        // The first one is what the pupil gets with one click.
+        let found: Vec<(&str, usize)> = resp.errors.iter()
+            .map(|e| (e.rule_name.as_str(), e.position))
+            .collect();
+        errors_with_suggestions.sort_by_key(|e| {
+            apply_suggestion::article_waits_for_split_word(&e.rule_name, e.position, &found)
+        });
 
         if !errors_with_suggestions.is_empty() {
             for (i, ge) in errors_with_suggestions.iter().enumerate() {
@@ -8674,7 +8681,18 @@ self.grammar_queue.clear();
                 // and rules come from the active LanguageBundle (Bokmål here;
                 // Nynorsk and other languages override the trait method).
                 if ge.rule_name.contains("kjoenn") || ge.rule_name.contains("kjønn") {
-                    corrected = self.language.fix_adjective_agreement(&corrected);
+                    let adjusted = self.language.fix_adjective_agreement(&corrected);
+                    let has_reading = |word: &str, pos: mtag::types::Pos| {
+                        self.analyzer.as_ref()
+                            .and_then(|a| a.dict_lookup(word))
+                            .map_or(false, |readings| readings.iter().any(|r| r.pos == pos))
+                    };
+                    corrected = apply_suggestion::keep_adjective_changes(
+                        &corrected,
+                        &adjusted,
+                        |w| has_reading(w, mtag::types::Pos::Adj),
+                        |w| has_reading(w, mtag::types::Pos::Subst),
+                    );
                 }
                 if corrected.trim() == resp.sentence.trim() {
                     continue;
@@ -13542,98 +13560,58 @@ impl eframe::App for ContextApp {
                                     // in green right after. Short "fordi" line.
                                     // "Vis mer" toggles the full detailed view.
                                     // --------------------------------------------------
-                                    // Compute the replacement WORD (not the whole corrected
-                                    // sentence). `suggestion` here is often the full corrected
-                                    // sentence for grammar rules — we align it with the original
-                                    // by finding the word at the same whitespace-index as
-                                    // `error_word`, which yields the single replacement token.
-                                    let replacement_word: String = (|| {
-                                        // If suggestion looks like a single token (no whitespace),
-                                        // use it directly.
-                                        if !suggestion.trim().contains(char::is_whitespace) {
-                                            return suggestion.trim().to_string();
-                                        }
-                                        // Otherwise diff word-by-word.
-                                        let orig_words: Vec<&str> = sentence.split_whitespace().collect();
-                                        let corr_words: Vec<&str> = suggestion.split_whitespace().collect();
-                                        // Find the index of error_word in the original.
-                                        let err_lower = error_word.to_lowercase();
-                                        let idx = orig_words.iter().position(|w| {
-                                            let stripped: String = w.chars().filter(|c| c.is_alphanumeric() || *c == '\u{00ab}' || *c == '\u{00bb}' || matches!(*c, 'æ'|'ø'|'å'|'Æ'|'Ø'|'Å')).collect();
-                                            stripped.to_lowercase() == err_lower
-                                        });
-                                        match idx {
-                                            Some(i) if i < corr_words.len() => corr_words[i].trim_matches(|c: char| c.is_ascii_punctuation()).to_string(),
-                                            _ => {
-                                                // Fallback: return first word that differs.
-                                                for (i, ow) in orig_words.iter().enumerate() {
-                                                    if let Some(cw) = corr_words.get(i) {
-                                                        if ow.to_lowercase() != cw.to_lowercase() {
-                                                            return cw.trim_matches(|c: char| c.is_ascii_punctuation()).to_string();
-                                                        }
-                                                    }
-                                                }
-                                                suggestion.clone()
-                                            }
-                                        }
-                                    })();
+                                    // `suggestion` is the whole corrected sentence. Show only
+                                    // the words that differ, exactly as the text will change.
+                                    let change = if rule_name == "llm_correction" || suggestion.is_empty() {
+                                        None
+                                    } else {
+                                        apply_suggestion::change_between(&sentence, &suggestion)
+                                    };
 
-                                    if rule_name != "llm_correction"
-                                        && !replacement_word.is_empty()
-                                        && !error_word.is_empty()
-                                    {
+                                    if let Some(change) = change {
                                         ui.add_space(8.0);
                                         let sentence_size = 18.0 * s;
                                         ui.horizontal_wrapped(|ui| {
-                                            let err_lower = error_word.to_lowercase();
-                                            let sent_lower = sentence.to_lowercase();
-                                            match sent_lower.find(&err_lower) {
-                                                Some(pos) => {
-                                                    let before = &sentence[..pos];
-                                                    let word_slice = &sentence[pos..pos + error_word.len()];
-                                                    let after = &sentence[pos + error_word.len()..];
-                                                    if !before.is_empty() {
-                                                        ui.label(egui::RichText::new(before)
-                                                            .size(sentence_size)
-                                                            .color(popup_theme.text));
-                                                    }
-                                                    ui.label(egui::RichText::new(word_slice)
-                                                        .size(sentence_size)
-                                                        .strikethrough()
-                                                        .color(popup_theme.err));
-                                                    ui.add_space(2.0);
-                                                    ui.label(egui::RichText::new(&replacement_word)
-                                                        .size(sentence_size)
-                                                        .strong()
-                                                        .color(popup_theme.ok));
-                                                    if !after.is_empty() {
-                                                        ui.label(egui::RichText::new(after)
-                                                            .size(sentence_size)
-                                                            .color(popup_theme.text));
-                                                    }
-                                                }
-                                                None => {
-                                                    ui.label(egui::RichText::new(&sentence)
-                                                        .size(sentence_size)
-                                                        .color(popup_theme.text));
-                                                }
+                                            if !change.before.is_empty() {
+                                                ui.label(egui::RichText::new(&change.before)
+                                                    .size(sentence_size)
+                                                    .color(popup_theme.text));
+                                            }
+                                            if !change.removed.is_empty() {
+                                                ui.label(egui::RichText::new(&change.removed)
+                                                    .size(sentence_size)
+                                                    .strikethrough()
+                                                    .color(popup_theme.err));
+                                            }
+                                            if !change.added.is_empty() {
+                                                ui.label(egui::RichText::new(&change.added)
+                                                    .size(sentence_size)
+                                                    .strong()
+                                                    .color(popup_theme.ok));
+                                            }
+                                            if !change.after.is_empty() {
+                                                ui.label(egui::RichText::new(&change.after)
+                                                    .size(sentence_size)
+                                                    .color(popup_theme.text));
                                             }
                                         });
                                         ui.add_space(14.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(egui::RichText::new(&error_word)
-                                                .size(16.0 * s)
-                                                .strong()
-                                                .strikethrough()
-                                                .color(popup_theme.err));
-                                            ui.label(egui::RichText::new("▶")
-                                                .size(14.0 * s)
-                                                .color(popup_theme.muted));
-                                            ui.label(egui::RichText::new(&replacement_word)
-                                                .size(16.0 * s)
-                                                .strong()
-                                                .color(popup_theme.ok));
-                                        });
+                                        if !change.removed.is_empty() && !change.added.is_empty() {
+                                            ui.horizontal(|ui| {
+                                                ui.label(egui::RichText::new(&change.removed)
+                                                    .size(16.0 * s)
+                                                    .strong()
+                                                    .strikethrough()
+                                                    .color(popup_theme.err));
+                                                ui.label(egui::RichText::new("▶")
+                                                    .size(14.0 * s)
+                                                    .color(popup_theme.muted));
+                                                ui.label(egui::RichText::new(&change.added)
+                                                    .size(16.0 * s)
+                                                    .strong()
+                                                    .color(popup_theme.ok));
+                                            });
+                                        }
                                         ui.add_space(8.0);
                                         // Toggle to reveal the old detailed view
                                         if ui.selectable_label(
