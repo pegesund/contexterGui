@@ -617,6 +617,7 @@ pub fn find_candidates_pipeline(
     let mut repeated_char_candidates: HashSet<String> = HashSet::new();
 
     let uses_compound = lang.uses_compound_lookup();
+    let phase_started = std::time::Instant::now();
 
     // ── Fuzzy lookup — language-dispatched ──────────────────────────────
     // BM/NN: compound walker handles BOTH single-word fuzzy AND multi-part
@@ -685,6 +686,8 @@ pub fn find_candidates_pipeline(
             }
         }
     }
+    let fuzzy_ms = phase_started.elapsed().as_millis();
+    let after_fuzzy_n = candidates.len();
 
     // Source 2: Prefix lookup (missing-letter typos)
     // Applies to all languages — it's a targeted source, not a fuzzy lookup.
@@ -856,6 +859,8 @@ pub fn find_candidates_pipeline(
             }
         }
     }
+    let extra_ms = phase_started.elapsed().as_millis().saturating_sub(fuzzy_ms);
+    let after_extra_n = candidates.len();
 
     // Source 11: Inflected forms of candidates
     {
@@ -895,6 +900,8 @@ pub fn find_candidates_pipeline(
             }
         }
     }
+    let inflect_ms = phase_started.elapsed().as_millis().saturating_sub(fuzzy_ms + extra_ms);
+    let after_inflect_n = candidates.len();
 
     // Source 12: Phonetic substitutions for dyslexic users
     // Language-specific sound confusions from the LanguageSpelling trait.
@@ -1034,6 +1041,23 @@ pub fn find_candidates_pipeline(
         passing.push((candidate.clone(), *score));
     }
 
+    let total_ms = phase_started.elapsed().as_millis();
+    if total_ms >= 50 {
+        log::debug!(
+            "candidate phase: word='{}' total_ms={} fuzzy_ms={} extra_ms={} inflect_ms={} rest_ms={} n_fuzzy={} n_extra={} n_inflect={} n_pass={}",
+            word_lower,
+            total_ms,
+            fuzzy_ms,
+            extra_ms,
+            inflect_ms,
+            total_ms.saturating_sub(fuzzy_ms + extra_ms + inflect_ms),
+            after_fuzzy_n,
+            after_extra_n,
+            after_inflect_n,
+            passing.len()
+        );
+    }
+
     passing
 }
 
@@ -1068,48 +1092,47 @@ pub fn sentence_score(model: &mut Model, sentence: &str, target: &str) -> f32 {
     total / weight_sum
 }
 
-/// Score a multi-token candidate by masking each subword token individually.
-/// "Katten sitter på stolen" with candidate "sitter" (tokens: "s", "itter"):
-///   - Mask "s": "Katten <mask> itter på stolen" → logit for "s"
-///   - Mask "itter": "Katten s <mask> på stolen" → logit for "itter"
-///   - Sum both → total score for "sitter"
-pub fn subword_score(model: &mut Model, sentence: &str, candidate: &str) -> f32 {
-    // Tokenize full sentence to get token IDs and find candidate position
+const SUBWORD_BATCH_SIZE: usize = 16;
+
+enum PreparedSubword {
+    Score(f32),
+    Jobs { cand_ids: Vec<u32>, jobs: Vec<(Vec<u32>, usize)> },
+    Fallback,
+}
+
+fn find_token_span(haystack: &[u32], needle: &[u32]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    for i in 0..=haystack.len() - needle.len() {
+        if haystack[i..i + needle.len()] == needle[..] {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn prepare_subword(model: &Model, sentence: &str, candidate: &str) -> PreparedSubword {
     let enc = match model.tokenizer.encode(sentence.to_string(), false) {
         Ok(e) => e,
-        Err(_) => return f32::NEG_INFINITY,
+        Err(_) => return PreparedSubword::Score(f32::NEG_INFINITY),
     };
     let sent_ids: Vec<u32> = enc.get_ids().to_vec();
 
-    // Tokenize candidate to get its subword tokens
     let cand_enc = match model.tokenizer.encode(format!(" {}", candidate.to_lowercase()), false) {
         Ok(e) => e,
-        Err(_) => return f32::NEG_INFINITY,
+        Err(_) => return PreparedSubword::Score(f32::NEG_INFINITY),
     };
     let cand_ids: Vec<u32> = cand_enc.get_ids().to_vec();
-    if cand_ids.is_empty() { return f32::NEG_INFINITY; }
-
-    // Find where candidate tokens appear in sentence tokens
-    // Try exact match first, then fuzzy (first token match only)
-    let mut start_pos = None;
-    for i in 0..sent_ids.len().saturating_sub(cand_ids.len() - 1) {
-        if sent_ids[i] == cand_ids[0] {
-            let matches = cand_ids.iter().enumerate().all(|(k, &cid)| {
-                i + k < sent_ids.len() && sent_ids[i + k] == cid
-            });
-            if matches {
-                start_pos = Some(i);
-                break;
-            }
-        }
+    if cand_ids.is_empty() {
+        return PreparedSubword::Score(f32::NEG_INFINITY);
     }
-    // Fallback: if exact match fails, find the candidate word in the sentence text
-    // and use its character position to estimate the token position
+
+    let mut start_pos = find_token_span(&sent_ids, &cand_ids);
     if start_pos.is_none() {
         let sent_lower = sentence.to_lowercase();
         let cand_lower = candidate.to_lowercase();
         if let Some(char_pos) = sent_lower.find(&cand_lower) {
-            // Count tokens before this character position
             let prefix = &sentence[..char_pos];
             if let Ok(prefix_enc) = model.tokenizer.encode(prefix.to_string(), false) {
                 let tok_pos = prefix_enc.get_ids().len();
@@ -1119,59 +1142,140 @@ pub fn subword_score(model: &mut Model, sentence: &str, candidate: &str) -> f32 
             }
         }
     }
+    if start_pos.is_none() {
+        return PreparedSubword::Fallback;
+    }
 
-    let start = match start_pos {
-        Some(s) => s,
-        None => {
-            // Last resort: fall back to sentence_score
-            return sentence_score(model, sentence, candidate);
-        }
-    };
-
-    // Direct token-level masking — no text decode/re-encode roundtrip.
-    // Encode the full sentence with special tokens (CLS/SEP), find candidate tokens,
-    // mask each one in the token array, forward pass with raw IDs.
     let enc_full = match model.tokenizer.encode(sentence.to_string(), true) {
         Ok(e) => e,
-        Err(_) => return f32::NEG_INFINITY,
+        Err(_) => return PreparedSubword::Score(f32::NEG_INFINITY),
     };
     let full_ids: Vec<u32> = enc_full.get_ids().to_vec();
-
-    // Find candidate tokens in the full encoding (with special tokens)
-    let mut start_s = None;
-    for i in 0..full_ids.len().saturating_sub(cand_ids.len().saturating_sub(1)) {
-        if full_ids[i] == cand_ids[0] {
-            let matches = cand_ids.iter().enumerate().all(|(k, &cid)| {
-                i + k < full_ids.len() && full_ids[i + k] == cid
-            });
-            if matches {
-                start_s = Some(i);
-                break;
-            }
-        }
-    }
-    let start_pos = match start_s {
+    let start_pos = match find_token_span(&full_ids, &cand_ids) {
         Some(s) => s,
-        None => return f32::NEG_INFINITY,
+        None => return PreparedSubword::Score(f32::NEG_INFINITY),
     };
 
     let mask_id = model.tokenizer.token_to_id("<mask>")
         .or_else(|| model.tokenizer.token_to_id("[MASK]"))
         .unwrap_or(4);
-    let mut total: f32 = 0.0;
-    let mut scored: usize = 0;
+    let mut jobs = Vec::with_capacity(cand_ids.len());
     for k in 0..cand_ids.len() {
         let pos = start_pos + k;
-        if pos >= full_ids.len() { break; }
+        if pos >= full_ids.len() {
+            break;
+        }
         let mut masked = full_ids.clone();
         masked[pos] = mask_id;
-        if let Ok((logits, _)) = model.forward_ids(&masked, pos) {
-            total += logits[cand_ids[k] as usize];
-            scored += 1;
+        jobs.push((masked, pos));
+    }
+    if jobs.is_empty() {
+        return PreparedSubword::Score(f32::NEG_INFINITY);
+    }
+    PreparedSubword::Jobs { cand_ids, jobs }
+}
+
+fn score_prepared_jobs(
+    model: &mut Model,
+    prepared: &[PreparedSubword],
+) -> Vec<f32> {
+    let mut scores = vec![f32::NEG_INFINITY; prepared.len()];
+    let mut pending_jobs: Vec<(usize, u32, Vec<u32>, usize)> = Vec::new();
+    for (idx, item) in prepared.iter().enumerate() {
+        match item {
+            PreparedSubword::Score(score) => scores[idx] = *score,
+            PreparedSubword::Fallback => {}
+            PreparedSubword::Jobs { cand_ids, jobs } => {
+                for (k, (ids, pos)) in jobs.iter().enumerate() {
+                    pending_jobs.push((idx, cand_ids[k], ids.clone(), *pos));
+                }
+            }
         }
     }
-    if scored == 0 { return f32::NEG_INFINITY; }
-    total / scored as f32
+
+    let mut totals = vec![0.0f32; prepared.len()];
+    let mut counts = vec![0usize; prepared.len()];
+    let mut offset = 0;
+    while offset < pending_jobs.len() {
+        let end = (offset + SUBWORD_BATCH_SIZE).min(pending_jobs.len());
+        let chunk: Vec<(Vec<u32>, usize)> = pending_jobs[offset..end]
+            .iter()
+            .map(|(_, _, ids, pos)| (ids.clone(), *pos))
+            .collect();
+        let batch_started = std::time::Instant::now();
+        let logits_batch = match model.batched_forward_ids(&chunk) {
+            Ok((logits, batch_ms)) => {
+                log::debug!(
+                    "BERT rerank batch: size={} max_len={} infer_ms={:.1} wall_ms={}",
+                    chunk.len(),
+                    chunk.iter().map(|(ids, _)| ids.len()).max().unwrap_or(0),
+                    batch_ms,
+                    batch_started.elapsed().as_millis()
+                );
+                logits
+            }
+            Err(err) => {
+                log::debug!("BERT rerank batch failed, serial fallback: {}", err);
+                // Fall back to the original serial path if the backend rejects the batch.
+                for (sample_idx, token_id, ids, pos) in &pending_jobs[offset..end] {
+                    if let Ok((logits, _)) = model.forward_ids(ids, *pos) {
+                        if let Some(&logit) = logits.get(*token_id as usize) {
+                            totals[*sample_idx] += logit;
+                            counts[*sample_idx] += 1;
+                        }
+                    }
+                }
+                offset = end;
+                continue;
+            }
+        };
+        for (local_idx, logits) in logits_batch.into_iter().enumerate() {
+            let (sample_idx, token_id, _, _) = &pending_jobs[offset + local_idx];
+            if let Some(&logit) = logits.get(*token_id as usize) {
+                totals[*sample_idx] += logit;
+                counts[*sample_idx] += 1;
+            }
+        }
+        offset = end;
+    }
+
+    for (idx, item) in prepared.iter().enumerate() {
+        if matches!(item, PreparedSubword::Jobs { .. }) {
+            scores[idx] = if counts[idx] == 0 {
+                f32::NEG_INFINITY
+            } else {
+                totals[idx] / counts[idx] as f32
+            };
+        }
+    }
+    scores
+}
+
+/// Score a multi-token candidate by masking each subword token individually.
+/// "Katten sitter på stolen" with candidate "sitter" (tokens: "s", "itter"):
+///   - Mask "s": "Katten <mask> itter på stolen" → logit for "s"
+///   - Mask "itter": "Katten s <mask> på stolen" → logit for "itter"
+///   - Sum both → total score for "sitter"
+pub fn subword_score(model: &mut Model, sentence: &str, candidate: &str) -> f32 {
+    subword_scores_batch(model, &[(sentence.to_string(), candidate.to_string())])
+        .into_iter()
+        .next()
+        .unwrap_or(f32::NEG_INFINITY)
+}
+
+/// Score many `(sentence, candidate)` pairs with batched BERT forwards.
+pub fn subword_scores_batch(model: &mut Model, items: &[(String, String)]) -> Vec<f32> {
+    let prepared: Vec<PreparedSubword> = items
+        .iter()
+        .map(|(sentence, candidate)| prepare_subword(model, sentence, candidate))
+        .collect();
+    let mut scores = score_prepared_jobs(model, &prepared);
+    for (idx, item) in prepared.iter().enumerate() {
+        if matches!(item, PreparedSubword::Fallback) {
+            scores[idx] = sentence_score(model, &items[idx].0, &items[idx].1);
+        }
+    }
+    scores
 }
 
 /// Phase 2a: BERT scoring only — no grammar.
@@ -1199,12 +1303,14 @@ pub fn bert_score_only(
     let all_cands: Vec<String> = candidates.iter().take(30).map(|(c, _)| c.clone()).collect();
 
     // Step 1: Boundary scoring
+    let boundary_started = std::time::Instant::now();
     let scored: Vec<(String, f32)> = match spelling::score_spelling(model, context_before, context_after, &all_cands) {
         Ok(result) => result.scored_candidates.into_iter()
             .map(|(c, s)| (c.trim().to_string(), s))
             .collect(),
         Err(_) => return candidates.to_vec(),
     };
+    let boundary_ms = boundary_started.elapsed().as_millis();
     if scored.is_empty() { return candidates.to_vec(); }
 
     let ortho_map: HashMap<String, f32> = candidates.iter().cloned().collect();
@@ -1242,13 +1348,25 @@ pub fn bert_score_only(
         } else {
             all_cands.first().map(|c| c.to_lowercase()).unwrap_or_default()
         };
-        let mut reranked: Vec<(String, f32)> = top_set.iter().map(|candidate| {
+        let rerank_items: Vec<(String, String)> = top_set.iter().map(|candidate| {
             let corrected_sent = if let Some(pos) = sentence_cased.to_lowercase().find(&word_lower) {
                 format!("{}{}{}", &sentence_cased[..pos], candidate, &sentence_cased[pos + word_lower.len()..])
             } else {
                 format!("{}{}{}", context_before, candidate, context_after)
             };
-            let sent_score = subword_score(model, &corrected_sent, candidate);
+            (corrected_sent, candidate.clone())
+        }).collect();
+        let rerank_started = std::time::Instant::now();
+        let rerank_scores = subword_scores_batch(model, &rerank_items);
+        log::debug!(
+            "BERT score timing: cands={} boundary_ms={} rerank_n={} rerank_ms={}",
+            all_cands.len(),
+            boundary_ms,
+            rerank_items.len(),
+            rerank_started.elapsed().as_millis()
+        );
+        let mut reranked: Vec<(String, f32)> = top_set.iter().enumerate().map(|(idx, candidate)| {
+            let sent_score = rerank_scores.get(idx).copied().unwrap_or(f32::NEG_INFINITY);
             let ortho = ortho_map.get(candidate.as_str()).copied().unwrap_or(0.5);
             (candidate.clone(), sent_score * ortho.sqrt())
         }).collect();
@@ -1256,6 +1374,11 @@ pub fn bert_score_only(
         promote_orthographic_anchor(&word_lower, &mut reranked, &ortho_map);
         reranked
     } else {
+        log::debug!(
+            "BERT score timing: cands={} boundary_ms={} rerank_n=0 rerank_ms=0",
+            all_cands.len(),
+            boundary_ms
+        );
         weighted
     }
 }
@@ -1439,13 +1562,17 @@ pub fn score_and_rerank(
             all_cands.first().map(|c| c.to_lowercase()).unwrap_or_default()
         };
         let weighted_map: HashMap<String, f32> = weighted.iter().cloned().collect();
-        let mut reranked: Vec<(String, f32)> = top_set.iter().map(|candidate| {
+        let rerank_items: Vec<(String, String)> = top_set.iter().map(|candidate| {
             let corrected_sent = if let Some(pos) = sentence_cased.to_lowercase().find(&word_lower) {
                 format!("{}{}{}", &sentence_cased[..pos], candidate, &sentence_cased[pos + word_lower.len()..])
             } else {
                 format!("{}{}{}", context_before, candidate, context_after)
             };
-            let sent_score = subword_score(model, &corrected_sent, candidate);
+            (corrected_sent, candidate.clone())
+        }).collect();
+        let rerank_scores = subword_scores_batch(model, &rerank_items);
+        let mut reranked: Vec<(String, f32)> = top_set.iter().enumerate().map(|(idx, candidate)| {
+            let sent_score = rerank_scores.get(idx).copied().unwrap_or(f32::NEG_INFINITY);
             let ortho = ortho_map.get(candidate.as_str()).copied().unwrap_or(0.5);
             let eff = if grammar_suggested.contains(candidate) { 1.0 } else { ortho };
             (candidate.clone(), sent_score * eff.sqrt())
