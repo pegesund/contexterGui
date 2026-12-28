@@ -487,7 +487,13 @@ fn take_answer_pipe() -> std::io::Result<std::fs::File> {
         use std::os::windows::io::AsHandle;
         use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
         let answers = std::io::stdout().as_handle().try_clone_to_owned()?;
+        // The C runtime that is loaded already keeps its own copy (dup2); one that comes with
+        // Prolog later reads the standard handle.
+        // SAFETY: the answers have their own handle; stderr stays open.
         unsafe {
+            if libc::dup2(2, 1) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             let err = GetStdHandle(STD_ERROR_HANDLE).map_err(std::io::Error::other)?;
             SetStdHandle(STD_OUTPUT_HANDLE, err).map_err(std::io::Error::other)?;
         }
