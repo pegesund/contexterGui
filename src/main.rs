@@ -681,6 +681,31 @@ fn sentence_occurrences_with_offsets(
         .collect()
 }
 
+/// Check the caret sentence before the rest of the paragraph so the first
+/// underline can appear without waiting for every later sentence.
+fn sentence_check_order(
+    occurrences: &[(String, usize)],
+    cursor_offset: Option<usize>,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..occurrences.len()).collect();
+    let Some(cursor) = cursor_offset else {
+        return order;
+    };
+    let caret_idx = occurrences.iter().position(|(sentence, doc_offset)| {
+        let end = doc_offset.saturating_add(sentence.chars().count());
+        cursor >= *doc_offset && cursor <= end
+    }).or_else(|| {
+        occurrences
+            .iter()
+            .rposition(|(_, doc_offset)| *doc_offset <= cursor)
+    });
+    if let Some(idx) = caret_idx {
+        order.retain(|i| *i != idx);
+        order.insert(0, idx);
+    }
+    order
+}
+
 fn writing_error_has_visible_panel_text(e: &WritingError) -> bool {
     match e.category {
         ErrorCategory::Spelling => {
@@ -1006,6 +1031,12 @@ fn notepad_same_pid_tab_switched(previous_title: &str, next_title: &str) -> bool
 
 fn writing_editor_changed(previous: &str, next: &str) -> bool {
     !previous.is_empty() && !next.is_empty() && previous != next
+}
+
+/// Notepad can publish the window key before the focused editor id is known.
+/// Filling that missing suffix is the same document, not a tab switch.
+fn writing_editor_identity_refined(previous: &str, next: &str) -> bool {
+    previous.ends_with(':') && next.starts_with(previous) && next.len() > previous.len()
 }
 
 /// Word COM can stay the last successful bridge after focus leaves Word.
@@ -1390,7 +1421,8 @@ mod cross_language_barrier_tests {
         error_paragraph_matches_surface,
         find_word_doc_range_at_position, has_mixed_non_titlecase,
         browser_route_key, route_key_for_context, known_word_spelling_variants_for_analyzer,
-        editor_identity_key, writing_editor_changed, notepad_same_pid_tab_switched,
+        editor_identity_key, writing_editor_changed, writing_editor_identity_refined,
+        notepad_same_pid_tab_switched,
         word_bulk_probe_allowed, pid_switch_clears_writing_route,
         unsupported_foreground_suspends_writing_context, parked_writing_session_matches,
         paragraph_id_matches_bridge, is_word_scoped_paragraph_id,
@@ -1741,6 +1773,16 @@ mod cross_language_barrier_tests {
         assert!(writing_editor_changed(&interview, &technical));
         assert!(!writing_editor_changed(&interview, &interview));
         assert!(!writing_editor_changed("", &technical));
+        let notepad_window = editor_identity_key(28896, 592118, "notepad", "");
+        let notepad_editor = editor_identity_key(
+            28896,
+            592118,
+            "notepad",
+            "592118:9c0004980199ce19:4d53590c420e00c",
+        );
+        assert!(writing_editor_identity_refined(&notepad_window, &notepad_editor));
+        assert!(!writing_editor_identity_refined(&notepad_editor, &notepad_window));
+        assert!(!writing_editor_identity_refined(&interview, &technical));
         assert_eq!(
             editor_identity_key(1, 2, "*Dette er notatbokSwitchA i Notepad. - Notepad", "doc"),
             editor_identity_key(1, 2, "Dette er notatbokSwitchA i Notepad. - Notepad", "doc"),
@@ -2052,7 +2094,7 @@ mod bridge_manager_tests {
         addin_change_matches_expected_replacement, addin_cursor_just_finished_word,
         addin_sentence_hash, addin_sentence_is_current,
         grammar_response_sentence_hash, same_sentence_occurrence,
-        sentence_occurrences_with_offsets, BridgeManager, ForegroundRoute,
+        sentence_check_order, sentence_occurrences_with_offsets, BridgeManager, ForegroundRoute,
     };
     use crate::bridge::{CursorContext, TextBridge};
     use crate::platform::{AppKind, ForegroundApp, PlatformServices};
@@ -2078,6 +2120,13 @@ mod bridge_manager_tests {
 
         assert_eq!(occurrences[0].1, 10);
         assert_eq!(occurrences[1].1, 10 + sentence.chars().count() + 1);
+
+        let caret_in_second = occurrences[1].1 + 2;
+        assert_eq!(
+            sentence_check_order(&occurrences, Some(caret_in_second)),
+            vec![1, 0]
+        );
+        assert_eq!(sentence_check_order(&occurrences, None), vec![0, 1]);
         assert!(!same_sentence_occurrence(
             "browser:0",
             sentence,
@@ -7633,6 +7682,145 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
         }
     }
 
+    /// Surface unknown words from the dictionary before SWI grammar returns.
+    /// Uses the same unknown-word detector and visibility filters as the
+    /// grammar response path, so the early underline matches the later verdict.
+    fn fast_surface_unknown_words(
+        &mut self,
+        sentence: &str,
+        doc_offset: usize,
+        para_id: &str,
+        doc_text: &str,
+    ) -> Vec<DeferredSpellingPush> {
+        let Some(analyzer) = self.analyzer.clone() else {
+            return Vec::new();
+        };
+        let tokens = analyzer.analyze(sentence);
+        let compound = |word: &str| nostos_cognio::grammar::is_novel_compound(&analyzer, word);
+        let unknowns = nostos_cognio::grammar::find_unknown_words_full(
+            &analyzer,
+            &tokens,
+            sentence,
+            None,
+            doc_text,
+            Some(&compound),
+        );
+        let mut unknown_items: Vec<(String, usize)> = unknowns
+            .iter()
+            .map(|unk| {
+                let display_word = word_token_at_position(sentence, &unk.word, unk.position)
+                    .unwrap_or_else(|| unk.word.clone());
+                (display_word, unk.position)
+            })
+            .collect();
+        let mut unknown_lowers: std::collections::HashSet<String> = unknown_items
+            .iter()
+            .map(|(word, _)| word.to_lowercase())
+            .collect();
+        let mut token_position = 0usize;
+        for token in sentence.split_whitespace() {
+            let clean = clean_word_token(token);
+            if clean.is_empty() {
+                continue;
+            }
+            let lower = clean.to_lowercase();
+            if !unknown_lowers.contains(&lower)
+                && self.should_force_cased_unknown_spelling(clean, sentence)
+            {
+                unknown_lowers.insert(lower);
+                unknown_items.push((clean.to_string(), token_position));
+            }
+            token_position += 1;
+        }
+
+        let mut surfaced = Vec::new();
+        for (unk_word, unk_position) in unknown_items {
+            if !self.should_surface_unknown_spelling_word(&unk_word, sentence)
+                && !self.should_force_cased_unknown_spelling(&unk_word, sentence)
+            {
+                continue;
+            }
+            let deferred = DeferredSpellingPush {
+                explanation: self.language.ui_word_not_in_dict(&unk_word),
+                word: unk_word,
+                sentence: sentence.to_string(),
+                paragraph_id: para_id.to_string(),
+                doc_offset,
+                position: unk_position,
+            };
+            if self.deferred_spelling_was_dismissed(&deferred) {
+                continue;
+            }
+            let already_pending = self.pending_spelling_bert.iter().any(|p| {
+                p.deferred_push.as_ref().map_or(false, |d| {
+                    d.word.eq_ignore_ascii_case(&deferred.word)
+                        && d.position == deferred.position
+                        && same_sentence_occurrence(
+                            &d.paragraph_id,
+                            &d.sentence,
+                            d.doc_offset,
+                            &deferred.paragraph_id,
+                            &deferred.sentence,
+                            deferred.doc_offset,
+                        )
+                })
+            });
+            if already_pending {
+                continue;
+            }
+            if self.push_unranked_spelling_error(&deferred) {
+                log!(
+                    "  fast spelling underline: '{}' (before grammar, para={})",
+                    deferred.word,
+                    trunc(para_id, 10)
+                );
+            }
+            surfaced.push(deferred);
+        }
+        surfaced
+    }
+
+    /// Publish the current writing errors to `/errors` and the active bridges.
+    /// Called as soon as dictionary underlines exist, so a later grammar poll
+    /// cannot hide those marks until ranking starts.
+    fn publish_writing_errors_json(&mut self) {
+        let active_error_bridge = self.manager.active_bridge_name().to_string();
+        let macos_word_foreground = self.macos_word_error_scope_active();
+        let json = if self.writing_context_suspended {
+            "[]".to_string()
+        } else {
+            format!("[{}]", self.writing_errors.iter()
+            .filter(|e| {
+                !e.ignored
+                    && error_paragraph_matches_surface(
+                        &e.paragraph_id,
+                        &active_error_bridge,
+                        macos_word_foreground,
+                    )
+                    && writing_error_has_visible_panel_text(e)
+            })
+            .map(|e| {
+                let cat = match e.category {
+                    ErrorCategory::Spelling => "spelling",
+                    ErrorCategory::Grammar => "grammar",
+                    ErrorCategory::SentenceBoundary => "sentence_boundary",
+                };
+                format!(r#"{{"category":"{}","word":"{}","suggestion":"{}","rule":"{}","sentence":"{}","paragraph_id":"{}","doc_offset":{}}}"#,
+                    cat, escape_json_str(&e.word), escape_json_str(&e.suggestion),
+                    escape_json_str(&e.rule_name), escape_json_str(&e.sentence_context),
+                    escape_json_str(&e.paragraph_id), e.doc_offset)
+            })
+            .collect::<Vec<_>>()
+            .join(","))
+        };
+        for bridge in &self.manager.bridges {
+            bridge.update_errors_json(&json);
+        }
+        if let Ok(mut shared) = self.shared_errors_json.lock() {
+            *shared = json;
+        }
+    }
+
     /// Process a single paragraph read via COM — mirrors process_addin_changed_paragraphs for Mac.
     /// Called on each keystroke with the paragraph at cursor. Only reprocesses if text changed.
     fn process_com_changed_paragraph(
@@ -7742,6 +7930,8 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
         let sentences = sentences;
         let sentence_occurrences =
             sentence_occurrences_with_offsets(&clean_text, &sentences, char_start);
+        let sentence_order = sentence_check_order(&sentence_occurrences, cursor_offset);
+        let fast_doc_text = self.last_doc_text.clone();
         let new_hashes: Vec<u64> = sentence_occurrences
             .iter()
             .map(|(sentence, doc_offset)| {
@@ -7787,8 +7977,11 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
         // already has surrounding prose and the user expects feedback without
         // pressing space.
         let mut any_replayed = false;
-        if let Some(actor) = &self.grammar_actor {
-            for (sentence_text, doc_offset) in &sentence_occurrences {
+        let mut fast_painted = false;
+        let grammar_user_words = self.user_dict.as_ref().map_or(vec![], |ud| ud.list_words());
+        if self.grammar_actor.is_some() {
+            for idx in sentence_order {
+                let (sentence_text, doc_offset) = &sentence_occurrences[idx];
                 let sent_h = hash_str(&format!("{}|{}|{}", para_id, doc_offset, sentence_text));
                 let is_complete = sentence_text.ends_with('.') || sentence_text.ends_with('!')
                     || sentence_text.ends_with('?') || sentence_text.ends_with(':');
@@ -7899,19 +8092,44 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
                     continue;
                 }
 
-                let uw = self.user_dict.as_ref().map_or(vec![], |ud| ud.list_words());
-                actor.check_sentence_with_doc(
+                // Dictionary pass first: SWI grammar currently runs before
+                // unknown-word detection, so the underline used to wait for
+                // the full sentence check. Surface the same unknown words
+                // now, then let grammar and BERT catch up.
+                let newly = self.fast_surface_unknown_words(
                     sentence_text,
                     *doc_offset,
                     &para_id,
-                    0,
-                    &self.last_doc_text,
-                    &uw,
-                    &self.manager.active_route_key,
+                    &fast_doc_text,
                 );
+                if !newly.is_empty() {
+                    fast_painted = true;
+                    // Show the caret sentence underline before the rest of
+                    // the paragraph is scanned. Ranking still starts from the
+                    // grammar response, after these marks are already visible.
+                    self.sync_error_underlines();
+                    self.publish_writing_errors_json();
+                }
+                // Start SWI on this sentence now. Waiting until every later
+                // sentence has been scanned would delay grammar and ranking.
                 self.grammar_inflight.insert(sent_h);
-                log!("Grammar send (COM): '{}' (para={} doc_off={})", trunc(sentence_text, 50), trunc(&para_id, 10), doc_offset);
+                if let Some(actor) = &self.grammar_actor {
+                    actor.check_sentence_with_doc(
+                        sentence_text,
+                        *doc_offset,
+                        &para_id,
+                        0,
+                        &fast_doc_text,
+                        &grammar_user_words,
+                        &self.manager.active_route_key,
+                    );
+                    log!("Grammar send (COM): '{}' (para={} doc_off={})", trunc(sentence_text, 50), trunc(&para_id, 10), doc_offset);
+                }
             }
+        }
+        if fast_painted {
+            self.sync_error_underlines();
+            self.publish_writing_errors_json();
         }
 
         // Store new sentence hashes
@@ -9314,6 +9532,7 @@ self.grammar_queue.clear();
         // methods like find_spelling_suggestions.
         let mut unknown_words_to_rank: Vec<(DeferredSpellingPush, Vec<String>)> = Vec::new();
         let mut known_variant_checks_to_send: Vec<(String, Vec<String>, String, String, usize)> = Vec::new();
+        let mut variant_scan_responses: Vec<(String, String, usize)> = Vec::new();
         let mut cache_dirty = false;
 
         while let Some(resp) = actor.try_recv() {
@@ -9397,7 +9616,6 @@ self.grammar_queue.clear();
             ));
 
             let mut added_casing_error = false;
-            let mut added_known_variant_check = false;
             let mut seen_casing_words = std::collections::HashSet::new();
             for token in resp.sentence.split_whitespace() {
                 let clean = clean_word_token(token);
@@ -9465,76 +9683,14 @@ self.grammar_queue.clear();
                 cache_dirty = true;
             }
 
-            // Handle grammar errors — only for complete sentences (ends with punctuation)
-            let mut seen_variant_words = std::collections::HashSet::new();
-            for token in resp.sentence.split_whitespace() {
-                let clean = clean_word_token(token);
-                if clean.is_empty() {
-                    continue;
-                }
-                let clean_lower = clean.to_lowercase();
-                if !seen_variant_words.insert(clean_lower.clone()) {
-                    continue;
-                }
-                if !self.bert_ready {
-                    continue;
-                }
-                let active_route_key = self.manager.active_route_key.clone();
-                if self.is_recent_spell_replacement_output(
-                    &active_route_key,
-                    clean,
-                    &resp.paragraph_id,
-                    resp.doc_offset,
-                ) {
-                    log!(
-                        "Skipping known-word variant dispatch for Spell replacement echo: '{}' para='{}' offset={}",
-                        clean,
-                        trunc(&resp.paragraph_id, 10),
-                        resp.doc_offset,
-                    );
-                    continue;
-                }
-                let variants = self.spelling_variants_for_suppressed_token(clean, &resp.sentence);
-                if variants.is_empty() {
-                    continue;
-                }
-                let already_displayed = self.writing_errors.iter().any(|e| {
-                    e.word.eq_ignore_ascii_case(clean)
-                        && !e.ignored
-                        && same_sentence_occurrence(
-                            &e.paragraph_id, &e.sentence_context, e.doc_offset,
-                            &resp.paragraph_id, &resp.sentence, resp.doc_offset,
-                        )
-                });
-                let already_pending = self.pending_consonant_bert.iter().any(|pending| {
-                    pending.word.eq_ignore_ascii_case(&clean_lower)
-                        && pending.sentence_ctx == resp.sentence
-                        && pending.doc_offset == resp.doc_offset
-                });
-                let already_queued = known_variant_checks_to_send.iter().any(|(word, _, sentence, paragraph_id, doc_offset)| {
-                    word.eq_ignore_ascii_case(&clean_lower)
-                        && sentence == &resp.sentence
-                        && paragraph_id == &resp.paragraph_id
-                        && *doc_offset == resp.doc_offset
-                });
-                if already_displayed || already_pending || already_queued {
-                    continue;
-                }
-
-                log!(
-                    "known-word spelling variant check: '{}' variants={:?}",
-                    clean_lower,
-                    variants
-                );
-                known_variant_checks_to_send.push((
-                    clean_lower,
-                    variants,
-                    resp.sentence.clone(),
-                    resp.paragraph_id.clone(),
-                    resp.doc_offset,
-                ));
-                added_known_variant_check = true;
-            }
+            // Variant candidate generation is deferred until unknown-word
+            // ranking has been queued. Doing it here made BERT wait behind
+            // the whole grammar-response batch.
+            variant_scan_responses.push((
+                resp.sentence.clone(),
+                resp.paragraph_id.clone(),
+                resp.doc_offset,
+            ));
 
             let has_actionable_unknown_words = resp.unknown_words.iter().any(|unk| {
                 self.should_surface_unknown_spelling_word(&unk.word, &resp.sentence)
@@ -9558,18 +9714,13 @@ self.grammar_queue.clear();
                 // Shown after the loop. When a known word is still being
                 // compared with its spelling variants, they wait for that
                 // answer (see release_held_grammar).
-                if added_known_variant_check {
-                    if let Some(entry) = self.sentence_cache.entries.get_mut(&ck_resp) {
-                        entry.pending += 1;
-                    }
-                }
                 self.held_grammar.push(HeldGrammar {
                     sentence: resp.sentence.clone(),
                     paragraph_id: resp.paragraph_id.clone(),
                     doc_offset: resp.doc_offset,
                     route_key: resp.route_key.clone(),
                     errors: resp.errors.clone(),
-                    waited: added_known_variant_check,
+                    waited: false,
                 });
             }
 
@@ -9658,11 +9809,24 @@ self.grammar_queue.clear();
                     }
                     continue;
                 }
-                if already_displayed {
+                let displayed_ranked = self.writing_errors.iter().any(|e| {
+                    matches!(e.category, ErrorCategory::Spelling)
+                        && e.word.to_lowercase() == unk_word_lower
+                        && e.position == unk_position
+                        && !e.ignored
+                        && !e.suggestion.trim().is_empty()
+                        && same_sentence_occurrence(
+                            &e.paragraph_id, &e.sentence_context, e.doc_offset,
+                            &resp.paragraph_id, &resp.sentence, resp.doc_offset,
+                        )
+                });
+                if already_displayed && displayed_ranked {
                     // The word won't be re-queued for BERT (its verdict was
                     // computed when an earlier prefix of this sentence was
                     // checked) — but THIS sentence's cache entry still needs
                     // the full verdict. Copy it from the displayed error.
+                    // An early dictionary underline with an empty suggestion
+                    // still falls through so ranking can start.
                     let src = self.writing_errors.iter().find(|e| {
                         matches!(e.category, ErrorCategory::Spelling)
                             && e.word.to_lowercase() == unk_word_lower
@@ -9722,6 +9886,17 @@ self.grammar_queue.clear();
             .map(|ud| ud.list_words()).unwrap_or_default();
         let doc_word_counts_snapshot = self.doc_word_counts.clone();
         let mut painted_unknown_word = false;
+        // Paint every underline in this batch before ranking starts, so a
+        // slow CPU is not busy with BERT while the first marks are still
+        // waiting to be drawn.
+        for (deferred, _) in &unknown_words_to_rank {
+            if self.push_unranked_spelling_error(deferred) {
+                painted_unknown_word = true;
+            }
+        }
+        if painted_unknown_word {
+            self.sync_error_underlines();
+        }
         for (deferred, fuzzy_fallback) in unknown_words_to_rank {
             let mut request_id_opt: Option<bert_worker::RequestId> = None;
             if self.bert_ready {
@@ -9757,9 +9932,6 @@ self.grammar_queue.clear();
                     route_key: self.manager.active_route_key.clone(),
                     deferred_push: Some(deferred.clone()),
                 });
-                if self.push_unranked_spelling_error(&deferred) {
-                    painted_unknown_word = true;
-                }
                 log!("  immediate spelling underline: '{}' (waiting for BERT rank, id={})",
                      deferred.word, request_id);
             } else {
@@ -9811,6 +9983,23 @@ self.grammar_queue.clear();
                     continue;
                 }
                 log!("  Spelling (no BERT): '{}' → '{}'", deferred.word, best);
+                if let Some(existing) = self.writing_errors.iter_mut().find(|e| {
+                    !e.ignored && Self::spelling_error_matches_deferred(e, &deferred)
+                }) {
+                    existing.suggestion = best.clone();
+                    existing.top_candidates = top5.clone();
+                    self.cache_sentence_spelling(&deferred.sentence, CachedSentenceError {
+                        is_grammar: false,
+                        word: deferred.word.clone(),
+                        suggestion: best,
+                        explanation: deferred.explanation.clone(),
+                        rule_name: "stavefeil".to_string(),
+                        error_word: String::new(),
+                        position: deferred.position,
+                        top_candidates: top5,
+                    });
+                    continue;
+                }
                 self.writing_errors.push(WritingError {
                     category: ErrorCategory::Spelling,
                     word: deferred.word.clone(),
@@ -9838,6 +10027,95 @@ self.grammar_queue.clear();
                 });
                 for b in &self.manager.bridges {
                     b.underline_word(&deferred.word, &deferred.paragraph_id, "#FF0000");
+                }
+            }
+        }
+        for (sentence, paragraph_id, doc_offset) in variant_scan_responses {
+            let mut seen_variant_words = std::collections::HashSet::new();
+            let mut added_known_variant_check = false;
+            for token in sentence.split_whitespace() {
+                let clean = clean_word_token(token);
+                if clean.is_empty() {
+                    continue;
+                }
+                let clean_lower = clean.to_lowercase();
+                if !seen_variant_words.insert(clean_lower.clone()) {
+                    continue;
+                }
+                if !self.bert_ready {
+                    continue;
+                }
+                let active_route_key = self.manager.active_route_key.clone();
+                if self.is_recent_spell_replacement_output(
+                    &active_route_key,
+                    clean,
+                    &paragraph_id,
+                    doc_offset,
+                ) {
+                    log!(
+                        "Skipping known-word variant dispatch for Spell replacement echo: '{}' para='{}' offset={}",
+                        clean,
+                        trunc(&paragraph_id, 10),
+                        doc_offset,
+                    );
+                    continue;
+                }
+                let variants = self.spelling_variants_for_suppressed_token(clean, &sentence);
+                if variants.is_empty() {
+                    continue;
+                }
+                let already_displayed = self.writing_errors.iter().any(|e| {
+                    e.word.eq_ignore_ascii_case(clean)
+                        && !e.ignored
+                        && same_sentence_occurrence(
+                            &e.paragraph_id, &e.sentence_context, e.doc_offset,
+                            &paragraph_id, &sentence, doc_offset,
+                        )
+                });
+                let already_pending = self.pending_consonant_bert.iter().any(|pending| {
+                    pending.word.eq_ignore_ascii_case(&clean_lower)
+                        && pending.sentence_ctx == sentence
+                        && pending.doc_offset == doc_offset
+                });
+                let already_queued = known_variant_checks_to_send.iter().any(|(word, _, queued_sentence, queued_paragraph, queued_offset)| {
+                    word.eq_ignore_ascii_case(&clean_lower)
+                        && queued_sentence == &sentence
+                        && queued_paragraph == &paragraph_id
+                        && *queued_offset == doc_offset
+                });
+                if already_displayed || already_pending || already_queued {
+                    continue;
+                }
+
+                log!(
+                    "known-word spelling variant check: '{}' variants={:?}",
+                    clean_lower,
+                    variants
+                );
+                known_variant_checks_to_send.push((
+                    clean_lower,
+                    variants,
+                    sentence.clone(),
+                    paragraph_id.clone(),
+                    doc_offset,
+                ));
+                added_known_variant_check = true;
+            }
+            if added_known_variant_check {
+                if let Some(held) = self.held_grammar.iter_mut().find(|held| {
+                    same_sentence_occurrence(
+                        &held.paragraph_id, &held.sentence, held.doc_offset,
+                        &paragraph_id, &sentence, doc_offset,
+                    )
+                }) {
+                    if !held.waited {
+                        held.waited = true;
+                        let ck = sentence_cache_key_for_language(self.language.code(), &sentence);
+                        if let Some(entry) = self.sentence_cache.entries.get_mut(&ck) {
+                            entry.pending += 1;
+                            cache_dirty = true;
+                        }
+                    }
                 }
             }
         }
@@ -10706,7 +10984,8 @@ impl eframe::App for ContextApp {
                     editor_key = self.prev_editor_key.clone();
                 }
                 if fg.pid == self.prev_writing_fg_pid
-                    && (writing_editor_changed(&self.prev_editor_key, &editor_key)
+                    && ((writing_editor_changed(&self.prev_editor_key, &editor_key)
+                        && !writing_editor_identity_refined(&self.prev_editor_key, &editor_key))
                         || notepad_tab_switch)
                 {
                     log!(
@@ -10915,41 +11194,7 @@ impl eframe::App for ContextApp {
         let macos_word_foreground = self.macos_word_error_scope_active();
 
         // Update errors JSON for /errors endpoint
-        {
-            let json = if self.writing_context_suspended {
-                "[]".to_string()
-            } else {
-                format!("[{}]", self.writing_errors.iter()
-                .filter(|e| {
-                    !e.ignored
-                        && error_paragraph_matches_surface(
-                            &e.paragraph_id,
-                            &active_error_bridge,
-                            macos_word_foreground,
-                        )
-                        && writing_error_has_visible_panel_text(e)
-                })
-                .map(|e| {
-                    let cat = match e.category {
-                        ErrorCategory::Spelling => "spelling",
-                        ErrorCategory::Grammar => "grammar",
-                        ErrorCategory::SentenceBoundary => "sentence_boundary",
-                    };
-                    format!(r#"{{"category":"{}","word":"{}","suggestion":"{}","rule":"{}","sentence":"{}","paragraph_id":"{}","doc_offset":{}}}"#,
-                        cat, escape_json_str(&e.word), escape_json_str(&e.suggestion),
-                        escape_json_str(&e.rule_name), escape_json_str(&e.sentence_context),
-                        escape_json_str(&e.paragraph_id), e.doc_offset)
-                })
-                .collect::<Vec<_>>()
-                .join(","))
-            };
-            for bridge in &self.manager.bridges {
-                bridge.update_errors_json(&json);
-            }
-            if let Ok(mut shared) = self.shared_errors_json.lock() {
-                *shared = json;
-            }
-        }
+        self.publish_writing_errors_json();
 
         // Push current completions/open_completions to the /completions endpoint
         // (used by scripts/test-focus-errors.sh).
