@@ -3348,10 +3348,9 @@ struct PendingSpellingBert {
     /// Route that owned the request when it was dispatched. BERT runs on a
     /// worker, so a result may arrive after the active editor has changed.
     route_key: String,
-    /// When Some(...), the WritingError doesn't exist yet and should be
-    /// pushed once BERT ranks the candidates. Lets us defer underline +
-    /// suggestion display until the result is ranked, so the user never
-    /// sees an ortho-first guess that flips to the BERT-best one.
+    /// When Some(...), the unknown word was underlined immediately with an
+    /// empty suggestion. BERT ranking fills in the suggestion, or removes
+    /// the mark if the word is later suppressed.
     deferred_push: Option<DeferredSpellingPush>,
 }
 
@@ -5948,7 +5947,9 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
                             );
                             continue;
                         }
-                        self.handle_consonant_bert_response(pending, &scored_candidates);
+                        if self.handle_consonant_bert_response(pending, &scored_candidates) {
+                            spelling_pushed = true;
+                        }
                     }
                 }
 
@@ -5961,11 +5962,89 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
         // Intentionally NO periodic repaint here. BERT results either land
         // before the user looks at the popup (the common case) or the next
         // user interaction (hover, click, focus) triggers a render naturally.
-        // We refactored to *only* push a WritingError once BERT has ranked
-        // its candidates, so there is no transient ortho-first guess to
-        // refresh stale state for.
+        // Unknown words are underlined immediately with an empty suggestion;
+        // this sync refreshes Word/Notepad marks after ranking or suppression.
         if spelling_pushed {
             self.sync_error_underlines();
+        }
+    }
+
+    fn spelling_error_matches_deferred(error: &WritingError, deferred: &DeferredSpellingPush) -> bool {
+        matches!(error.category, ErrorCategory::Spelling)
+            && error.word.to_lowercase() == deferred.word.to_lowercase()
+            && error.position == deferred.position
+            && same_sentence_occurrence(
+                &error.paragraph_id,
+                &error.sentence_context,
+                error.doc_offset,
+                &deferred.paragraph_id,
+                &deferred.sentence,
+                deferred.doc_offset,
+            )
+    }
+
+    fn spelling_word_is_user_suppressed(&self, word: &str) -> bool {
+        let lower = word.to_lowercase();
+        self.ignored_words.contains(&lower)
+            || self.user_dict.as_ref().map_or(false, |ud| ud.has_word(&lower))
+    }
+
+    fn deferred_spelling_was_dismissed(&self, deferred: &DeferredSpellingPush) -> bool {
+        self.spelling_word_is_user_suppressed(&deferred.word)
+            || self.writing_errors.iter().any(|e| {
+                e.ignored && Self::spelling_error_matches_deferred(e, deferred)
+            })
+    }
+
+    fn push_unranked_spelling_error(&mut self, deferred: &DeferredSpellingPush) -> bool {
+        let already = self.writing_errors.iter().any(|e| {
+            !e.ignored && Self::spelling_error_matches_deferred(e, deferred)
+        });
+        if already {
+            return false;
+        }
+        self.writing_errors.push(WritingError {
+            category: ErrorCategory::Spelling,
+            word: deferred.word.clone(),
+            suggestion: String::new(),
+            explanation: deferred.explanation.clone(),
+            rule_name: "stavefeil".to_string(),
+            sentence_context: deferred.sentence.clone(),
+            doc_offset: deferred.doc_offset,
+            position: deferred.position,
+            ignored: false,
+            word_doc_start: 0,
+            word_doc_end: 0,
+            underlined: false,
+            pinned: false,
+            paragraph_id: deferred.paragraph_id.clone(),
+            error_word: String::new(),
+            top_candidates: Vec::new(),
+        });
+        true
+    }
+
+    fn remove_deferred_spelling_error(&mut self, deferred: &DeferredSpellingPush) {
+        let mut to_clear: Vec<(usize, usize, String, String)> = Vec::new();
+        self.writing_errors.retain(|e| {
+            if e.ignored || !Self::spelling_error_matches_deferred(e, deferred) {
+                return true;
+            }
+            to_clear.push((
+                e.word_doc_start,
+                e.word_doc_end,
+                e.word.clone(),
+                e.paragraph_id.clone(),
+            ));
+            false
+        });
+        for (start, end, word, paragraph_id) in to_clear {
+            if !paragraph_id.is_empty() {
+                self.manager.clear_underline_word(&word, &paragraph_id);
+            }
+            if start < end {
+                self.manager.clear_error_underline(start, end);
+            }
         }
     }
 
@@ -6000,6 +6079,7 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
                         "spelling BERT response: suppressing '{}' after cross-language recheck",
                         deferred.word
                     );
+                    self.remove_deferred_spelling_error(deferred);
                     return;
                 }
                 let already = self.writing_errors.iter().any(|e| {
@@ -6022,6 +6102,13 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
                     position: deferred.position,
                     top_candidates: Vec::new(),
                 });
+                if self.deferred_spelling_was_dismissed(deferred) {
+                    log!(
+                        "spelling BERT response: keeping user dismissal of '{}'",
+                        deferred.word
+                    );
+                    return;
+                }
                 if !already {
                     self.writing_errors.push(WritingError {
                         category: ErrorCategory::Spelling,
@@ -6084,10 +6171,9 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
         };
 
         if let Some(deferred) = &pending.deferred_push {
-            // Path A: this BERT request was deferred from the grammar-actor
-            // unknown_words handler. We held off pushing the WritingError so
-            // the user never saw an ortho-first guess. Push it now with the
-            // properly ranked suggestion and draw the underline.
+            // Path A: the unknown word was underlined immediately with an
+            // empty suggestion. Fill in the BERT-ranked suggestion now, or
+            // remove the mark if ranking suppresses the word.
             let suggestion = capitalize(best, &deferred.sentence, &deferred.word);
             if !suggestion.is_empty()
                 && !spelling_correction_changes_word(&deferred.word, &suggestion)
@@ -6096,6 +6182,7 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
                     "spelling deferred push: suppressing no-op correction '{}'",
                     deferred.word
                 );
+                self.remove_deferred_spelling_error(deferred);
                 return;
             }
             // Top 5 alternates = next 4 BERT-ranked candidates (excluding the best pick).
@@ -6106,6 +6193,7 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
                     "spelling deferred push: suppressing '{}' after cross-language recheck",
                     deferred.word
                 );
+                self.remove_deferred_spelling_error(deferred);
                 return;
             }
 
@@ -6124,33 +6212,40 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
                 top_candidates: top5.clone(),
             });
 
-            let already = self.writing_errors.iter().any(|e| {
-                e.word.to_lowercase() == deferred.word.to_lowercase()
-                    && e.position == deferred.position
-                    && !e.ignored
-                    && same_sentence_occurrence(
-                        &e.paragraph_id, &e.sentence_context, e.doc_offset,
-                        &deferred.paragraph_id, &deferred.sentence, deferred.doc_offset,
-                    )
-            });
-            if already { return; }
+            if self.deferred_spelling_was_dismissed(deferred) {
+                log!(
+                    "spelling deferred push: keeping user dismissal of '{}'",
+                    deferred.word
+                );
+                return;
+            }
 
-            log!("spelling deferred push: '{}' → '{}' (BERT-ranked)", deferred.word, suggestion);
-            self.writing_errors.push(WritingError {
-                category: ErrorCategory::Spelling,
-                word: deferred.word.clone(),
-                suggestion,
-                explanation: deferred.explanation.clone(),
-                rule_name: "stavefeil_bert".to_string(),
-                sentence_context: deferred.sentence.clone(),
-                doc_offset: deferred.doc_offset,
-                position: deferred.position,
-                ignored: false,
-                word_doc_start: 0, word_doc_end: 0, underlined: false, pinned: false,
-                paragraph_id: deferred.paragraph_id.clone(),
-                error_word: String::new(),
-                top_candidates: top5,
-            });
+            if let Some(existing) = self.writing_errors.iter_mut().find(|e| {
+                !e.ignored && Self::spelling_error_matches_deferred(e, deferred)
+            }) {
+                existing.suggestion = suggestion.clone();
+                existing.explanation = deferred.explanation.clone();
+                existing.rule_name = "stavefeil_bert".to_string();
+                existing.top_candidates = top5.clone();
+                log!("spelling deferred push: '{}' → '{}' (BERT-ranked)", deferred.word, suggestion);
+            } else {
+                log!("spelling deferred push: '{}' → '{}' (BERT-ranked)", deferred.word, suggestion);
+                self.writing_errors.push(WritingError {
+                    category: ErrorCategory::Spelling,
+                    word: deferred.word.clone(),
+                    suggestion,
+                    explanation: deferred.explanation.clone(),
+                    rule_name: "stavefeil_bert".to_string(),
+                    sentence_context: deferred.sentence.clone(),
+                    doc_offset: deferred.doc_offset,
+                    position: deferred.position,
+                    ignored: false,
+                    word_doc_start: 0, word_doc_end: 0, underlined: false, pinned: false,
+                    paragraph_id: deferred.paragraph_id.clone(),
+                    error_word: String::new(),
+                    top_candidates: top5,
+                });
+            }
             // Sync_error_underlines (called from poll_bert_responses after this
             // handler) is the single source for applying underlines in Word.
 
@@ -6331,8 +6426,8 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
     }
 
     /// Handle BERT spelling score response for consonant confusion.
-    fn handle_consonant_bert_response(&mut self, pending: PendingConsonantBert, scored_candidates: &[(String, f32)]) {
-        if scored_candidates.is_empty() { return; }
+    fn handle_consonant_bert_response(&mut self, pending: PendingConsonantBert, scored_candidates: &[(String, f32)]) -> bool {
+        if scored_candidates.is_empty() { return false; }
         if self.is_recent_spell_replacement_output(
             &pending.route_key,
             &pending.word,
@@ -6346,7 +6441,7 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
                 trunc(&pending.paragraph_id, 10),
                 pending.doc_offset,
             );
-            return;
+            return false;
         }
         // scored_candidates is sorted best-first; first entry with the original word is the orig score
         let orig_score = scored_candidates.iter()
@@ -6364,7 +6459,10 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
                 let best = best.clone();
                 let suggestion = apply_original_initial_case(&best, &pending.word);
                 if !spelling_correction_changes_word(&pending.word, &suggestion) {
-                    return;
+                    return false;
+                }
+                if self.spelling_word_is_user_suppressed(&pending.word) {
+                    return false;
                 }
                 let already = self.writing_errors.iter().any(|e| {
                     matches!(e.category, ErrorCategory::Spelling)
@@ -6376,7 +6474,7 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
                         )
                 });
                 if already {
-                    return;
+                    return false;
                 }
                 let top_candidates: Vec<String> = scored_candidates.iter()
                     .filter(|(candidate, _)| candidate != &pending.word && candidate != &best)
@@ -6413,8 +6511,10 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
                     error_word: String::new(),
                     top_candidates,
                 });
+                return true;
             }
         }
+        false
     }
 
     /// Re-run unified suggestion pipeline for spelling errors that were created before
@@ -9084,15 +9184,12 @@ self.grammar_queue.clear();
 
             // Handle unknown words (spelling errors) — from check_sentence_full.
             //
-            // We deliberately do NOT push the WritingError here. Pushing the
-            // grammar-checker's fuzzy-only suggestion would let the user see
-            // "fiska" for "Jeg liker å spise fiskk" until the async BERT
-            // response upgrades it to "fisk". Per user feedback we wait with
-            // paint until the result is BERT-ranked. The `actor` borrow keeps
-            // `self` immutable for the duration of the while-loop, so we
-            // queue the deferred work here and process it after the loop
-            // ends (where we can call &mut self methods like
-            // `find_spelling_suggestions`).
+            // The underline is painted as soon as the word is known to be
+            // unknown. The suggestion stays empty until BERT ranks candidates,
+            // so the user never sees a transient ortho-first guess such as
+            // "fiska" for "fiskk". The `actor` borrow keeps `self` immutable
+            // for the duration of the while-loop, so we queue the deferred
+            // work here and process it after the loop ends.
             let mut unknown_items: Vec<(String, usize, Vec<String>)> = resp.unknown_words.iter()
                 .map(|unk| {
                     let display_word = word_token_at_position(&resp.sentence, &unk.word, unk.position)
@@ -9154,6 +9251,22 @@ self.grammar_queue.clear();
                             &resp.paragraph_id, &resp.sentence, resp.doc_offset,
                         )
                 });
+                if already_pending || already_in_queue {
+                    // Verdict for this word is in flight for an earlier text
+                    // of the sentence — we can't complete this entry now.
+                    // Bump pending with no matching decrement so the entry
+                    // never replays half a verdict; the next fresh check of
+                    // this sentence will rebuild it. This must win over
+                    // `already_displayed`: unknown words are underlined
+                    // immediately with an empty suggestion while BERT ranks.
+                    if let Some(e) = self.sentence_cache.entries
+                        .get_mut(&sentence_cache_key_for_language(self.language.code(), &resp.sentence))
+                    {
+                        e.pending += 1;
+                        cache_dirty = true;
+                    }
+                    continue;
+                }
                 if already_displayed {
                     // The word won't be re-queued for BERT (its verdict was
                     // computed when an earlier prefix of this sentence was
@@ -9190,20 +9303,6 @@ self.grammar_queue.clear();
                     }
                     continue;
                 }
-                if already_pending || already_in_queue {
-                    // Verdict for this word is in flight for an earlier text
-                    // of the sentence — we can't complete this entry now.
-                    // Bump pending with no matching decrement so the entry
-                    // never replays half a verdict; the next fresh check of
-                    // this text resets it and rebuilds completely.
-                    if let Some(entry) = self.sentence_cache.entries
-                        .get_mut(&sentence_cache_key_for_language(self.language.code(), &resp.sentence))
-                    {
-                        entry.pending += 1;
-                        cache_dirty = true;
-                    }
-                    continue;
-                }
 
                 let explanation = self.language.ui_word_not_in_dict(&unk_word);
                 let deferred = DeferredSpellingPush {
@@ -9223,20 +9322,15 @@ self.grammar_queue.clear();
             // via AppleScript (set underline of font to underline none).
         }
 
-        // Now the actor borrow is released — fire one SpellingFull request
-        // per unknown word to the BERT worker. The worker runs the full
-        // pipeline (candidate generation + grammar batch + BERT rerank)
-        // off the main thread, so this loop no longer blocks rendering.
-        // If BERT isn't ready we fall back to the grammar checker's fuzzy
-        // suggestion so the user still sees an underline immediately.
-        for (word, variants, sentence, paragraph_id, doc_offset) in known_variant_checks_to_send {
-            self.send_consonant_bert(&word, variants, &sentence, &paragraph_id, doc_offset);
-        }
-        self.release_held_grammar();
-
+        // Now the actor borrow is released — underline unknown words
+        // immediately, then fire one SpellingFull request per unknown word
+        // to the BERT worker. Known-word variant checks run after that so
+        // real typos are ranked first. If BERT isn't ready we fall back to
+        // the grammar checker's fuzzy suggestion.
         let user_dict_words_snapshot: Vec<String> = self.user_dict.as_ref()
             .map(|ud| ud.list_words()).unwrap_or_default();
         let doc_word_counts_snapshot = self.doc_word_counts.clone();
+        let mut painted_unknown_word = false;
         for (deferred, fuzzy_fallback) in unknown_words_to_rank {
             let mut request_id_opt: Option<bert_worker::RequestId> = None;
             if self.bert_ready {
@@ -9272,7 +9366,10 @@ self.grammar_queue.clear();
                     route_key: self.manager.active_route_key.clone(),
                     deferred_push: Some(deferred.clone()),
                 });
-                log!("  deferred spelling push: '{}' (waiting for BERT rank, id={})",
+                if self.push_unranked_spelling_error(&deferred) {
+                    painted_unknown_word = true;
+                }
+                log!("  immediate spelling underline: '{}' (waiting for BERT rank, id={})",
                      deferred.word, request_id);
             } else {
                 if !self.bert_ready && self.startup_rx.is_some() {
@@ -9352,6 +9449,16 @@ self.grammar_queue.clear();
                     b.underline_word(&deferred.word, &deferred.paragraph_id, "#FF0000");
                 }
             }
+        }
+        for (word, variants, sentence, paragraph_id, doc_offset) in known_variant_checks_to_send {
+            self.send_consonant_bert(&word, variants, &sentence, &paragraph_id, doc_offset);
+        }
+        // Variant checks are queued above, so held grammar for those sentences
+        // stays waiting until BERT answers. Sentences with no pending check
+        // can show their grammar errors now.
+        self.release_held_grammar();
+        if painted_unknown_word {
+            self.sync_error_underlines();
         }
         if cache_dirty {
             save_sentence_cache(&self.sentence_cache);

@@ -107,10 +107,18 @@ fn is_background_completion(request: &BertRequest) -> bool {
     )
 }
 
+fn is_unknown_word_spelling(request: &BertRequest) -> bool {
+    matches!(request, BertRequest::SpellingFull { .. })
+}
+
 /// Spelling and other explicit analysis requests must not wait behind stale
-/// autocomplete work. An already-running inference is allowed to finish, but
-/// the next worker slot always goes to the first non-completion request.
+/// autocomplete work. Unknown-word ranking runs before known-word variant
+/// checks so a pasted paragraph shows real typos first. An already-running
+/// inference is allowed to finish.
 fn pop_next_request(pending: &mut std::collections::VecDeque<BertRequest>) -> Option<BertRequest> {
+    if let Some(index) = pending.iter().position(is_unknown_word_spelling) {
+        return pending.remove(index);
+    }
     let priority_index = pending
         .iter()
         .position(|request| !is_background_completion(request));
@@ -298,6 +306,16 @@ fn worker_loop(
             }
             current
         };
+        // A variant check or completion can be dequeued first. If an unknown-word
+        // spelling request arrived in the same burst, rank that typo first.
+        let req = if !is_unknown_word_spelling(&req)
+            && pending.iter().any(is_unknown_word_spelling)
+        {
+            push_pending_request(&mut pending, req);
+            pop_next_request(&mut pending).expect("unknown-word spelling request just queued")
+        } else {
+            req
+        };
 
         match req {
             BertRequest::Completion {
@@ -374,6 +392,7 @@ fn worker_loop(
                     }
                 };
                 let compound_fst_ref = compound_fst.as_deref();
+                let candidates_started = std::time::Instant::now();
                 let ortho_candidates = crate::spelling_scorer::find_candidates_pipeline(
                     analyzer_ref,
                     compound_fst_ref,
@@ -384,6 +403,7 @@ fn worker_loop(
                     &sentence,
                     &*language,
                 );
+                let candidates_ms = candidates_started.elapsed().as_millis();
                 let word_lower = word.to_lowercase();
                 let sentence_lower = sentence.to_lowercase();
                 let (context_before, context_after) = if let Some(pos) = sentence_lower.find(&word_lower) {
@@ -397,17 +417,21 @@ fn worker_loop(
                 } else {
                     (context_after, sentence.clone())
                 };
+                let score_started = std::time::Instant::now();
                 let scored = crate::spelling_scorer::bert_score_only(
                     &mut model, &ortho_candidates,
                     &context_before, &context_after, &rerank_sentence,
                 );
+                let score_ms = score_started.elapsed().as_millis();
                 let elapsed_ms = started_at.elapsed().as_millis();
                 if crate::logging::debug_logging_enabled() && elapsed_ms >= 150 {
                     debug_log!(
-                        "BERT perf: spelling worker id={} word='{}' worker_ms={} candidates={} queued_after={}",
+                        "BERT perf: spelling worker id={} word='{}' worker_ms={} candidates_ms={} score_ms={} candidates={} queued_after={}",
                         id,
                         word,
                         elapsed_ms,
+                        candidates_ms,
+                        score_ms,
                         scored.len(),
                         pending.len()
                     );
@@ -725,6 +749,16 @@ mod tests {
         }
     }
 
+    fn variant_check(id: RequestId) -> BertRequest {
+        BertRequest::SpellingScore {
+            id,
+            context_before: "This is".to_string(),
+            context_after: ".".to_string(),
+            candidates: vec!["nott".to_string(), "not".to_string()],
+            sentence: "This is nott.".to_string(),
+        }
+    }
+
     #[test]
     fn pending_spelling_runs_before_queued_completion() {
         let mut pending = std::collections::VecDeque::from([
@@ -736,6 +770,19 @@ mod tests {
         assert!(matches!(pop_next_request(&mut pending), Some(BertRequest::SpellingFull { id: 2, .. })));
         assert!(matches!(pop_next_request(&mut pending), Some(BertRequest::CompleteWord { id: 1, .. })));
         assert!(matches!(pop_next_request(&mut pending), Some(BertRequest::CompleteWord { id: 3, .. })));
+    }
+
+    #[test]
+    fn unknown_word_spelling_runs_before_known_word_variant_checks() {
+        let mut pending = std::collections::VecDeque::from([
+            variant_check(1),
+            spelling(2),
+            variant_check(3),
+        ]);
+
+        assert!(matches!(pop_next_request(&mut pending), Some(BertRequest::SpellingFull { id: 2, .. })));
+        assert!(matches!(pop_next_request(&mut pending), Some(BertRequest::SpellingScore { id: 1, .. })));
+        assert!(matches!(pop_next_request(&mut pending), Some(BertRequest::SpellingScore { id: 3, .. })));
     }
 
     #[test]
