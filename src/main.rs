@@ -1016,10 +1016,36 @@ fn word_bulk_probe_allowed(word_foreground: bool, active_bridge: &str) -> bool {
 }
 
 /// Slack, Explorer, and other non-writing hops must leave the previous
-/// writing route intact so in-flight spelling work can finish and `/errors`
-/// still belongs to that editor.
+/// writing route intact so the same editor can be restored later.
+/// Visible errors and `/errors` are suspended separately while that hop
+/// is focused.
 fn pid_switch_clears_writing_route(now_writing_surface: bool) -> bool {
     now_writing_surface
+}
+
+/// Cursor, Slack, Explorer, and other unsupported apps should hide the
+/// active writing context. Spell's own window keeps the current session
+/// so toolbar clicks still work.
+fn unsupported_foreground_suspends_writing_context(
+    now_our_app: bool,
+    now_writing_surface: bool,
+    now_known_external: bool,
+) -> bool {
+    now_known_external && !now_our_app && !now_writing_surface
+}
+
+/// Restore a parked writing session only when the same editor comes back.
+fn parked_writing_session_matches(
+    parked_pid: u32,
+    parked_editor_key: &str,
+    fg_pid: u32,
+    editor_key: &str,
+) -> bool {
+    parked_pid != 0
+        && parked_pid == fg_pid
+        && (parked_editor_key.is_empty()
+            || editor_key.is_empty()
+            || parked_editor_key == editor_key)
 }
 
 /// Route ownership is stricter than bridge ownership. A Browser bridge can
@@ -1366,6 +1392,7 @@ mod cross_language_barrier_tests {
         browser_route_key, route_key_for_context, known_word_spelling_variants_for_analyzer,
         editor_identity_key, writing_editor_changed, notepad_same_pid_tab_switched,
         word_bulk_probe_allowed, pid_switch_clears_writing_route,
+        unsupported_foreground_suspends_writing_context, parked_writing_session_matches,
         paragraph_id_matches_bridge, is_word_scoped_paragraph_id,
         async_response_matches_active_route,
         grammar_response_sentence_hash, rescore_spelling_response,
@@ -1783,6 +1810,23 @@ mod cross_language_barrier_tests {
     fn non_writing_hop_does_not_clear_writing_route() {
         assert!(pid_switch_clears_writing_route(true));
         assert!(!pid_switch_clears_writing_route(false));
+    }
+
+    #[test]
+    fn unsupported_apps_suspend_visible_writing_context() {
+        assert!(unsupported_foreground_suspends_writing_context(false, false, true));
+        assert!(!unsupported_foreground_suspends_writing_context(false, true, true));
+        assert!(!unsupported_foreground_suspends_writing_context(true, false, false));
+        assert!(!unsupported_foreground_suspends_writing_context(false, false, false));
+    }
+
+    #[test]
+    fn parked_writing_session_restores_only_the_same_editor() {
+        assert!(parked_writing_session_matches(10, "10:1:notepad:edit-a", 10, "10:1:notepad:edit-a"));
+        assert!(!parked_writing_session_matches(10, "10:1:notepad:edit-a", 11, "11:2:notepad:edit-a"));
+        assert!(!parked_writing_session_matches(10, "10:1:notepad:edit-a", 10, "10:1:notepad:edit-b"));
+        assert!(parked_writing_session_matches(10, "", 10, "10:1:notepad:edit-a"));
+        assert!(!parked_writing_session_matches(0, "10:1:notepad:edit-a", 10, "10:1:notepad:edit-a"));
     }
 
     #[test]
@@ -4003,6 +4047,13 @@ struct ContextApp {
     /// PID of the last foreground writing surface. This intentionally skips
     /// transient non-writing foregrounds like Explorer and Task Switching.
     prev_writing_fg_pid: u32,
+    /// True while Cursor, Slack, or another unsupported app is focused.
+    /// Visible errors stay hidden until the same writing editor returns.
+    writing_context_suspended: bool,
+    parked_writing_pid: u32,
+    parked_editor_key: String,
+    parked_writing_errors: Vec<WritingError>,
+    parked_last_context: Option<CursorContext>,
     /// Whether the previous foreground writing surface was Word. A switch that
     /// involves Word on either side keeps Word error state (partial clear).
     prev_writing_fg_was_word: bool,
@@ -4547,9 +4598,91 @@ impl ContextApp {
     fn clear_for_app_switch(&mut self) {
         self.clear_route_analysis_state();
         self.manager.clear_context();
+        self.drop_parked_writing_context();
         self.last_poll = Instant::now()
             .checked_sub(self.poll_interval)
             .unwrap_or_else(Instant::now);
+    }
+
+    fn drop_parked_writing_context(&mut self) {
+        self.writing_context_suspended = false;
+        self.parked_writing_pid = 0;
+        self.parked_editor_key.clear();
+        self.parked_writing_errors.clear();
+        self.parked_last_context = None;
+    }
+
+    /// Hide the active writing session while an unsupported app is focused.
+    /// The parked editor can be restored later; it must not stay live in
+    /// `/errors`, tips, or Word underlines.
+    fn suspend_writing_context_for_unsupported_app(&mut self) {
+        if self.writing_context_suspended {
+            return;
+        }
+        log!(
+            "Unsupported foreground — suspending writing context for pid {}",
+            self.prev_writing_fg_pid
+        );
+        let _ = self.manager.clear_all_error_underlines();
+        if let Some(word) = self.manager.word_bridge() {
+            let _ = word.clear_all_error_underlines();
+        }
+        for error in &mut self.writing_errors {
+            error.underlined = false;
+        }
+        self.parked_writing_errors = std::mem::take(&mut self.writing_errors);
+        self.parked_writing_pid = self.prev_writing_fg_pid;
+        self.parked_editor_key = self.prev_editor_key.clone();
+        self.parked_last_context = self.manager.last_context.clone();
+        self.manager.last_context = None;
+        self.writing_context_suspended = true;
+        self.completions.clear();
+        self.open_completions.clear();
+        self.focused_error_idx = None;
+        self.context = Default::default();
+    }
+
+    fn restore_parked_writing_context(&mut self) {
+        log!(
+            "Restoring writing context for pid {} editor '{}'",
+            self.parked_writing_pid,
+            trunc(&self.parked_editor_key, 60)
+        );
+        self.writing_errors = std::mem::take(&mut self.parked_writing_errors);
+        self.manager.last_context = self.parked_last_context.take();
+        self.drop_parked_writing_context();
+        self.last_poll = Instant::now()
+            .checked_sub(self.poll_interval)
+            .unwrap_or_else(Instant::now);
+        self.sync_error_underlines();
+    }
+
+    fn resume_or_drop_parked_writing_context(&mut self, fg_pid: u32, editor_key: &str) {
+        if !self.writing_context_suspended {
+            return;
+        }
+        if parked_writing_session_matches(
+            self.parked_writing_pid,
+            &self.parked_editor_key,
+            fg_pid,
+            editor_key,
+        ) {
+            self.restore_parked_writing_context();
+            return;
+        }
+        log!(
+            "Dropping parked writing context: parked pid {} editor '{}' → pid {} editor '{}'",
+            self.parked_writing_pid,
+            trunc(&self.parked_editor_key, 40),
+            fg_pid,
+            trunc(editor_key, 40)
+        );
+        let same_pid_other_editor = self.parked_writing_pid != 0 && self.parked_writing_pid == fg_pid;
+        self.drop_parked_writing_context();
+        if same_pid_other_editor {
+            self.clear_route_analysis_state();
+            self.manager.clear_context();
+        }
     }
 
     fn cached_word_for_space_tts(&self) -> Option<String> {
@@ -4932,6 +5065,11 @@ impl ContextApp {
             prev_writing_title: String::new(),
             prev_fg_pid: 0,
             prev_writing_fg_pid: 0,
+            writing_context_suspended: false,
+            parked_writing_pid: 0,
+            parked_editor_key: String::new(),
+            parked_writing_errors: Vec::new(),
+            parked_last_context: None,
             prev_writing_fg_was_word: false,
             suppress_errors: false,
             prev_was_writing_app: None,
@@ -10422,6 +10560,14 @@ impl eframe::App for ContextApp {
                 self.last_external_layout_app = fg.clone();
             }
 
+            if unsupported_foreground_suspends_writing_context(
+                now_our_app,
+                now_writing_surface,
+                now_known_external,
+            ) {
+                self.suspend_writing_context_for_unsupported_app();
+            }
+
             // Cross-app switch: clear the visible document state immediately.
             // Errors and suggestions belong to the app/document that produced
             // them; keeping them while Slack/Notes/Word focus changes makes
@@ -10451,8 +10597,9 @@ impl eframe::App for ContextApp {
                 self.selected_completion = None;
                 self.last_caret_pos = None;
                 // Non-writing hops (Slack, taskbar, Explorer) keep the last
-                // writing route so `/errors` and in-flight BERT stay attached
-                // to that editor. A real writing-surface switch still drops it.
+                // writing route so the same editor can be restored. Visible
+                // errors are suspended separately. A real writing-surface
+                // switch still drops the route.
                 if pid_switch_clears_writing_route(now_writing_surface) {
                     self.manager.clear_context();
                 }
@@ -10501,9 +10648,10 @@ impl eframe::App for ContextApp {
                         && self.prev_writing_fg_pid != 0
                         && fg.pid != self.prev_writing_fg_pid;
                 if switching_between_writing_surfaces {
-                    let before = self.writing_errors.len();
+                    let before = self.writing_errors.len() + self.parked_writing_errors.len();
                     self.manager.clear_all_error_underlines();
                     self.clear_route_analysis_state();
+                    self.drop_parked_writing_context();
                     log!("Cross-app writing switch ({}→{}) — cleared {} route-owned errors",
                         self.prev_writing_fg_pid, fg.pid,
                         before);
@@ -10576,8 +10724,9 @@ impl eframe::App for ContextApp {
                     }
                     ctx.request_repaint();
                 }
-                self.prev_editor_key = editor_key;
+                self.prev_editor_key = editor_key.clone();
                 self.prev_writing_title = fg.title.clone();
+                self.resume_or_drop_parked_writing_context(fg.pid, &editor_key);
             }
 
             if now_word {
@@ -10729,7 +10878,9 @@ impl eframe::App for ContextApp {
         // suppress_errors and app-switch detection are handled at the very top
         // of update() (above the skip_processing gate) — nothing to do here.
 
-        self.poll_grammar_responses();
+        if !self.writing_context_suspended {
+            self.poll_grammar_responses();
+        }
 
         // Background bulk-change probe: a select-all-delete in Word often
         // produces NO context change (the cursor lands where the context
@@ -10748,13 +10899,16 @@ impl eframe::App for ContextApp {
         }
 
         
-        self.process_addin_changed_paragraphs();
-       
-        self.process_pending_com_midword_check();
+        if !self.writing_context_suspended {
+            self.process_addin_changed_paragraphs();
+            self.process_pending_com_midword_check();
+        }
 
 
         
-        self.poll_llm_responses();
+        if !self.writing_context_suspended {
+            self.poll_llm_responses();
+        }
        
 
         let active_error_bridge = self.manager.active_bridge_name().to_string();
@@ -10762,7 +10916,10 @@ impl eframe::App for ContextApp {
 
         // Update errors JSON for /errors endpoint
         {
-            let json = format!("[{}]", self.writing_errors.iter()
+            let json = if self.writing_context_suspended {
+                "[]".to_string()
+            } else {
+                format!("[{}]", self.writing_errors.iter()
                 .filter(|e| {
                     !e.ignored
                         && error_paragraph_matches_surface(
@@ -10784,7 +10941,8 @@ impl eframe::App for ContextApp {
                         escape_json_str(&e.paragraph_id), e.doc_offset)
                 })
                 .collect::<Vec<_>>()
-                .join(","));
+                .join(","))
+            };
             for bridge in &self.manager.bridges {
                 bridge.update_errors_json(&json);
             }
@@ -11351,7 +11509,7 @@ impl eframe::App for ContextApp {
         }
 
         // Poll for new context
-        if self.last_poll.elapsed() >= self.poll_interval {
+        if !self.writing_context_suspended && self.last_poll.elapsed() >= self.poll_interval {
             self.last_poll = Instant::now();
 
             // Track prev_fg_was_browser for legacy code paths.
@@ -11938,7 +12096,7 @@ impl eframe::App for ContextApp {
         } // end if !selection_mode (completion dispatch)
 
         // Poll ALL BERT worker responses (completions + sentence scoring + MLM)
-        if !self.selection_mode {
+        if !self.selection_mode && !self.writing_context_suspended {
             self.poll_bert_responses(&ctx);
             self.validate_consonant_checks();
             if !self.spelling_queue.is_empty() {
@@ -12148,7 +12306,8 @@ impl eframe::App for ContextApp {
                 || current_fg_kind_for_layout == platform::AppKind::OurApp
                 || slack_layout;
         let has_active_errors =
-            !suppress_panels_for_viewer && self.writing_errors.iter()
+            !self.writing_context_suspended
+                && !suppress_panels_for_viewer && self.writing_errors.iter()
                 .any(|e| {
                     !e.ignored
                         && error_paragraph_matches_surface(
