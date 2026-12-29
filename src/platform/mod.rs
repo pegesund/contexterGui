@@ -26,6 +26,67 @@ pub struct ForegroundApp {
     pub exe_name: String,
 }
 
+/// Win11 Notepad titles track the first document line, so typing changes the
+/// caption. Tab switches jump to a different document name.
+pub fn notepad_document_caption(title: &str) -> String {
+    let normalized = title.trim().trim_start_matches('*').trim();
+    let lower = normalized.to_ascii_lowercase();
+    const SUFFIX: &str = " - notepad";
+    if lower.ends_with(SUFFIX) {
+        let end = normalized.len().saturating_sub(SUFFIX.len());
+        return normalized[..end].trim().to_string();
+    }
+    normalized.to_string()
+}
+
+fn notepad_caption_looks_like_filename(caption: &str) -> bool {
+    let caption = caption.trim();
+    match caption.rsplit_once('.') {
+        Some((stem, ext))
+            if !stem.is_empty()
+                && (1..=8).contains(&ext.len())
+                && ext.chars().all(|ch| ch.is_ascii_alphanumeric()) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+/// True when a Notepad title change is first-line typing, not a tab switch.
+pub fn notepad_title_change_is_typing(previous: &str, next: &str) -> bool {
+    let prev = notepad_document_caption(previous);
+    let next_cap = notepad_document_caption(next);
+    if prev.eq_ignore_ascii_case(&next_cap) {
+        return true;
+    }
+    let prev_l = prev.to_lowercase();
+    let next_l = next_cap.to_lowercase();
+    if !prev_l.is_empty()
+        && !next_l.is_empty()
+        && (prev_l.starts_with(&next_l) || next_l.starts_with(&prev_l))
+    {
+        return true;
+    }
+    if prev.eq_ignore_ascii_case("untitled") {
+        return !notepad_caption_looks_like_filename(&next_cap);
+    }
+    // A jump back to Untitled is a tab switch, or the first line being
+    // cleared. Clearing editor state is cheaper than leaking the previous tab.
+    false
+}
+
+/// Title fragment used in same-pid editor identity. Notepad captions are
+/// omitted because they change while the user types.
+pub fn writing_editor_identity_title(exe_name: &str, title: &str) -> String {
+    if exe_name.eq_ignore_ascii_case("notepad.exe")
+        || title.to_ascii_lowercase().ends_with(" - notepad")
+    {
+        return "notepad".to_string();
+    }
+    title.trim().trim_start_matches('*').trim().to_string()
+}
+
 /// Coarse classification of the foreground app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppKind {
