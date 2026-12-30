@@ -257,6 +257,9 @@ pub struct WordComBridge {
     word_hwnd: HWND,
     wwg_hwnd: HWND,
     lang_word_id: i32,
+    /// Set after Alt-Tab into Word so the next COM read can retry even if the
+    /// caret is not yet visible.
+    force_rescan: std::cell::Cell<bool>,
 }
 
 impl WordComBridge {
@@ -278,7 +281,12 @@ impl WordComBridge {
             let window = Dispatch(disp);
             let _app = window.get_dispatch("Application").ok()?;
 
-            Some(WordComBridge { word_hwnd: hwnd, wwg_hwnd: target, lang_word_id })
+            Some(WordComBridge {
+                word_hwnd: hwnd,
+                wwg_hwnd: target,
+                lang_word_id,
+                force_rescan: std::cell::Cell::new(false),
+            })
         }
     }
 
@@ -513,14 +521,24 @@ impl TextBridge for WordComBridge {
         self.get_app().is_some()
     }
 
+    fn request_rescan(&self) {
+        self.force_rescan.set(true);
+    }
+
     fn read_context(&self) -> Option<CursorContext> {
-        // ONLY read text if Word has a visible blinking caret.
-        // No caret = our window has focus = skip COM calls (BridgeManager returns cached context).
-        // This prevents hundreds of COM calls per second when our always-on-top window is active.
-        let caret_pos = self.caret_pos();
+        // ONLY read text if Word has a visible blinking caret, unless a focus
+        // rescan is pending after Alt-Tab. No caret + Spell focused = skip COM.
+        let mut caret_pos = self.caret_pos();
+        let force = self.force_rescan.get();
         if caret_pos.is_none() {
-            return None;
+            if force && self.is_word_foreground() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                caret_pos = self.caret_pos();
+            } else {
+                return None;
+            }
         }
+        self.force_rescan.set(false);
         match self.get_raw_text() {
             Ok((raw, cursor_offset)) => {
                 let mut ctx = super::build_context(&raw, caret_pos);

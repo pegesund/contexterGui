@@ -594,6 +594,47 @@ fn last_word(text: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
+fn is_chromium_or_browser_exe(exe_name: &str) -> bool {
+    matches!(
+        exe_name,
+        "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "opera.exe" | "vivaldi.exe"
+    )
+}
+
+fn is_teams_exe(exe_name: &str) -> bool {
+    matches!(exe_name, "ms-teams.exe" | "teams.exe" | "msteams.exe")
+}
+
+/// Word is identified only by the Word executable. A `.docx` title on
+/// Explorer, a browser, or another app must not be classified as Word.
+pub(crate) fn classify_windows_app(app: &ForegroundApp, our_pid: u32) -> AppKind {
+    if app.pid == our_pid {
+        return AppKind::OurApp;
+    }
+    if app.exe_name == "winword.exe" {
+        return AppKind::Word;
+    }
+    if is_chromium_or_browser_exe(&app.exe_name) {
+        return AppKind::Browser;
+    }
+    if app.exe_name == "notepad.exe" {
+        return AppKind::Notepad;
+    }
+    AppKind::Other
+}
+
+/// Writing surfaces are an allowlist. Slack, terminals, and Spell's own
+/// console must not steal or replace the current document.
+pub(crate) fn is_windows_writing_app(app: &ForegroundApp, our_pid: u32) -> bool {
+    if app.pid == our_pid {
+        return false;
+    }
+    matches!(
+        classify_windows_app(app, our_pid),
+        AppKind::Word | AppKind::Browser | AppKind::Notepad
+    ) || is_teams_exe(&app.exe_name)
+}
+
 impl PlatformServices for WindowsPlatform {
     fn init_runtime(&self) {
         unsafe {
@@ -689,45 +730,11 @@ impl PlatformServices for WindowsPlatform {
     }
 
     fn classify_app(&self, app: &ForegroundApp) -> AppKind {
-        if app.pid == std::process::id() {
-            return AppKind::OurApp;
-        }
-        if app.exe_name == "winword.exe"
-            || app.title.contains(".docx")
-            || app.title.contains(".doc ")
-        {
-            return AppKind::Word;
-        }
-        if matches!(
-            app.exe_name.as_str(),
-            "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "opera.exe" | "vivaldi.exe"
-        ) {
-            return AppKind::Browser;
-        }
-        if app.exe_name == "notepad.exe" {
-            return AppKind::Notepad;
-        }
-        AppKind::Other
+        classify_windows_app(app, std::process::id())
     }
 
     fn is_writing_app(&self, app: &ForegroundApp) -> bool {
-        if app.pid == std::process::id() {
-            return false;
-        }
-        if matches!(self.classify_app(app), AppKind::Word | AppKind::Browser | AppKind::Notepad) {
-            return true;
-        }
-
-        !matches!(
-            app.exe_name.as_str(),
-            "werfault.exe"
-                | "snippingtool.exe"
-                | "shellexperiencehost.exe"
-                | "searchhost.exe"
-                | "startmenuexperiencehost.exe"
-                | "taskmgr.exe"
-                | "explorer.exe"
-        )
+        is_windows_writing_app(app, std::process::id())
     }
 
     fn screen_size(&self) -> (f32, f32) {
@@ -836,8 +843,20 @@ impl PlatformServices for WindowsPlatform {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_selection_poll, SelectionPoll};
+    use super::{
+        apply_selection_poll, classify_windows_app, is_windows_writing_app, SelectionPoll,
+    };
+    use crate::platform::{AppKind, ForegroundApp};
     use std::sync::{Arc, Mutex};
+
+    fn app(exe_name: &str, title: &str) -> ForegroundApp {
+        ForegroundApp {
+            pid: 42,
+            title: title.to_string(),
+            exe_name: exe_name.to_string(),
+            ..Default::default()
+        }
+    }
 
     #[test]
     fn external_app_without_selection_clears_cached_selection() {
@@ -858,5 +877,34 @@ mod tests {
             cache.lock().unwrap().as_deref(),
             Some("current selection")
         );
+    }
+
+    #[test]
+    fn word_is_classified_by_exe_only() {
+        assert_eq!(
+            classify_windows_app(&app("winword.exe", "Document1"), 1),
+            AppKind::Word
+        );
+        assert_eq!(
+            classify_windows_app(&app("explorer.exe", "notes.docx"), 1),
+            AppKind::Other
+        );
+        assert_ne!(
+            classify_windows_app(&app("chrome.exe", "report.docx - Google Chrome"), 1),
+            AppKind::Word
+        );
+    }
+
+    #[test]
+    fn writing_app_allowlist_excludes_slack_and_terminals() {
+        assert!(is_windows_writing_app(&app("winword.exe", "Doc"), 1));
+        assert!(is_windows_writing_app(&app("notepad.exe", "Untitled"), 1));
+        assert!(is_windows_writing_app(&app("ms-teams.exe", "Chat"), 1));
+        assert!(is_windows_writing_app(&app("chrome.exe", "Gmail"), 1));
+        assert!(is_windows_writing_app(&app("msedge.exe", "Mail"), 1));
+        assert!(!is_windows_writing_app(&app("slack.exe", "Slack"), 1));
+        assert!(!is_windows_writing_app(&app("notepad++.exe", "notes"), 1));
+        assert!(!is_windows_writing_app(&app("windowsterminal.exe", "pwsh"), 1));
+        assert!(!is_windows_writing_app(&app("explorer.exe", "File Explorer"), 1));
     }
 }

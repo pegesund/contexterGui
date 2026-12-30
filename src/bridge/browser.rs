@@ -70,6 +70,10 @@ pub struct BrowserBridge {
     /// Browser route that owns the pending replacement. A replacement in one
     /// editor must never delay fresh text from another tab, frame, or editor.
     replace_freeze_source: std::cell::RefCell<String>,
+    /// True while Chrome/Edge owns the foreground writing surface.
+    session_active: std::cell::Cell<bool>,
+    /// File mtime must be at least this new after entering the browser.
+    session_min_modified: std::cell::Cell<u64>,
 }
 
 impl BrowserBridge {
@@ -95,11 +99,33 @@ impl BrowserBridge {
             replace_replacement: std::cell::RefCell::new(String::new()),
             replace_freeze_time: std::cell::Cell::new(None),
             replace_freeze_source: std::cell::RefCell::new(String::new()),
+            session_active: std::cell::Cell::new(false),
+            session_min_modified: std::cell::Cell::new(0),
         }
+    }
+
+    fn unix_millis_now() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn payload_is_fresh_for_session(&self, modified: u64) -> bool {
+        let min_modified = self.session_min_modified.get();
+        if min_modified == 0 {
+            return true;
+        }
+        // Allow a small clock skew so an extension write that lands just as
+        // Chrome becomes foreground is still accepted.
+        modified + 1500 >= min_modified
     }
 
     fn cached_data(&self) -> Option<(String, usize, usize, Option<(i32, i32)>)> {
         if self.last_modified.get() == 0 {
+            return None;
+        }
+        if !self.payload_is_fresh_for_session(self.last_modified.get()) {
             return None;
         }
         let text = self.last_text.borrow().clone();
@@ -158,6 +184,11 @@ impl BrowserBridge {
         let modified = metadata.modified().ok()?
             .duration_since(std::time::UNIX_EPOCH).ok()?
             .as_millis() as u64;
+
+        if !self.payload_is_fresh_for_session(modified) {
+            log_browser("read_data_file: ignoring stale browser payload from a previous session");
+            return None;
+        }
 
         // Only re-read if file changed
         if modified == self.last_modified.get() {
@@ -341,6 +372,26 @@ impl BrowserBridge {
 impl TextBridge for BrowserBridge {
     fn name(&self) -> &str {
         "Browser"
+    }
+
+    fn begin_foreground_session(&self) {
+        if self.session_active.get() {
+            return;
+        }
+        self.session_active.set(true);
+        self.session_min_modified.set(Self::unix_millis_now());
+        self.last_read.set(None);
+        self.last_modified.set(0);
+        log_browser("Browser foreground session started; waiting for a fresh extension payload");
+    }
+
+    fn end_foreground_session(&self) {
+        if !self.session_active.get() {
+            return;
+        }
+        self.session_active.set(false);
+        self.session_min_modified.set(0);
+        log_browser("Browser foreground session ended");
     }
 
     fn replace_word(&self, new_text: &str) -> bool {
@@ -988,6 +1039,23 @@ mod tests {
         assert_eq!(bridge.replace_freeze_modified.get(), 0);
         assert!(bridge.replace_freeze_source.borrow().is_empty());
 
+        let _ = std::fs::remove_file(data);
+    }
+
+    #[test]
+    fn stale_payload_from_before_browser_session_is_rejected() {
+        let bridge = BrowserBridge::new();
+        let data = data_path();
+        std::fs::write(
+            &data,
+            r#"{"text":"old chrome text","cursorStart":3,"cursorEnd":3,"paragraphStart":0,"tabId":1,"frameId":0,"bridgeId":1,"url":"https://example.com","editorKind":"textarea"}"#,
+        ).expect("browser data");
+
+        bridge.session_active.set(true);
+        bridge.session_min_modified.set(BrowserBridge::unix_millis_now() + 10_000);
+        bridge.last_read.set(None);
+
+        assert!(bridge.read_data_file().is_none());
         let _ = std::fs::remove_file(data);
     }
 }

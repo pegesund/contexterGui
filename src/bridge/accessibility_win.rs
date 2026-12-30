@@ -40,6 +40,12 @@ pub struct AccessibilityBridge {
     /// UIA can report pre-replace text for a few frames after EM_REPLACESEL.
     replace_old_word: std::cell::RefCell<String>,
     replace_freeze_until: std::cell::Cell<Option<Instant>>,
+    /// Foreground window title used to distinguish same-pid editor switches.
+    fg_title: std::cell::RefCell<String>,
+    /// Foreground executable name, lowercase. Teams chat rules key off this.
+    fg_exe: std::cell::RefCell<String>,
+    /// Stable identity of the last real editor, included in UIA paragraph IDs.
+    editor_id: std::cell::RefCell<String>,
 }
 
 impl AccessibilityBridge {
@@ -55,6 +61,9 @@ impl AccessibilityBridge {
             saved_element_pid: std::cell::Cell::new(0),
             replace_old_word: std::cell::RefCell::new(String::new()),
             replace_freeze_until: std::cell::Cell::new(None),
+            fg_title: std::cell::RefCell::new(String::new()),
+            fg_exe: std::cell::RefCell::new(String::new()),
+            editor_id: std::cell::RefCell::new(String::new()),
         }
     }
 
@@ -62,6 +71,251 @@ impl AccessibilityBridge {
         doc.to_lowercase()
             .split(|c: char| !c.is_alphanumeric())
             .any(|w| w == word)
+    }
+
+    fn hash_identity(value: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn current_editor_id(&self, element: Option<&IUIAutomationElement>) -> String {
+        let title = crate::platform::writing_editor_identity_title(
+            &self.fg_exe.borrow(),
+            &self.fg_title.borrow(),
+        );
+        let element_key = element
+            .map(|el| Self::element_identity(el))
+            .unwrap_or_default();
+        format!(
+            "{}:{:x}:{:x}",
+            self.fg_hwnd.get(),
+            Self::hash_identity(&title),
+            Self::hash_identity(&element_key)
+        )
+    }
+
+    fn element_identity(element: &IUIAutomationElement) -> String {
+        unsafe {
+            let name = element
+                .CurrentName()
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            let automation_id = element
+                .CurrentAutomationId()
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            let control_type = element
+                .CurrentControlType()
+                .map(|value| value.0)
+                .unwrap_or_default();
+            format!("{name}|{automation_id}|{control_type}")
+        }
+    }
+
+    fn is_placeholder_compose(doc: &str) -> bool {
+        let trimmed = doc.trim();
+        trimmed.eq_ignore_ascii_case("type a message")
+            || trimmed.eq_ignore_ascii_case("skriv ei melding")
+            || trimmed.eq_ignore_ascii_case("skriv en melding")
+    }
+
+    /// A focused UIA element from another process must not replace the
+    /// current writing surface. Slack/toast focus steals can move keyboard
+    /// focus before Spell's foreground cache notices the pid change.
+    fn focused_element_belongs_to_foreground(focused_pid: u32, fg_pid: u32) -> bool {
+        fg_pid == 0 || focused_pid == fg_pid
+    }
+
+    /// Teams and other WebView hosts keep the editor in a child process.
+    /// Accept those elements when their native window still belongs to the
+    /// foreground HWND.
+    fn native_window_belongs_to_foreground(element: &IUIAutomationElement, fg_hwnd: isize) -> bool {
+        if fg_hwnd == 0 {
+            return false;
+        }
+        unsafe {
+            let Ok(handle) = element.CurrentNativeWindowHandle() else {
+                return false;
+            };
+            let hwnd = handle.0 as isize;
+            if hwnd == 0 {
+                return false;
+            }
+            if hwnd == fg_hwnd {
+                return true;
+            }
+            let root = GetAncestor(HWND(hwnd as *mut _), GA_ROOT);
+            !root.0.is_null() && root.0 as isize == fg_hwnd
+        }
+    }
+
+    fn parent_process_id(pid: u32) -> Option<u32> {
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+            let mut entry = PROCESSENTRY32W::default();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut found = None;
+            let mut has_entry = Process32FirstW(snapshot, &mut entry).is_ok();
+            while has_entry {
+                if entry.th32ProcessID == pid {
+                    found = Some(entry.th32ParentProcessID);
+                    break;
+                }
+                has_entry = Process32NextW(snapshot, &mut entry).is_ok();
+            }
+            let _ = CloseHandle(snapshot);
+            found.filter(|parent| *parent != 0 && *parent != pid)
+        }
+    }
+
+    fn process_is_descendant_of(mut pid: u32, ancestor: u32) -> bool {
+        if pid == 0 || ancestor == 0 {
+            return false;
+        }
+        for _ in 0..8 {
+            let Some(parent) = Self::parent_process_id(pid) else {
+                return false;
+            };
+            if parent == ancestor {
+                return true;
+            }
+            pid = parent;
+        }
+        false
+    }
+
+    fn focused_element_belongs_to_foreground_surface(
+        focused_pid: u32,
+        fg_pid: u32,
+        element_belongs_to_fg_window: bool,
+    ) -> bool {
+        Self::focused_element_belongs_to_foreground(focused_pid, fg_pid)
+            || (fg_pid != 0 && Self::process_is_descendant_of(focused_pid, fg_pid))
+            || element_belongs_to_fg_window
+    }
+
+    fn looks_like_object_replacement_chrome(doc: &str) -> bool {
+        let trimmed = doc.trim();
+        !trimmed.is_empty()
+            && trimmed.chars().all(|ch| {
+                ch == '\u{fffc}' || ch == '\u{fffd}' || ch.is_whitespace()
+            })
+    }
+
+    fn exe_is_teams(exe: &str) -> bool {
+        matches!(
+            exe.trim().to_ascii_lowercase().as_str(),
+            "ms-teams.exe" | "teams.exe" | "msteams.exe"
+        )
+    }
+
+    fn title_looks_like_teams(title: &str) -> bool {
+        let title = title.to_lowercase();
+        title.contains("microsoft teams") || title.starts_with("chat |")
+    }
+
+    fn is_teams_surface(exe: &str, title: &str) -> bool {
+        Self::exe_is_teams(exe) || Self::title_looks_like_teams(title)
+    }
+
+    fn teams_surface(&self) -> bool {
+        Self::is_teams_surface(&self.fg_exe.borrow(), &self.fg_title.borrow())
+    }
+
+    fn notepad_surface(&self) -> bool {
+        self.fg_exe.borrow().eq_ignore_ascii_case("notepad.exe")
+            || self.fg_title.borrow().to_ascii_lowercase().ends_with(" - notepad")
+    }
+
+    /// Teams chat history and meeting transcripts are Documents, not the
+    /// compose box. Scanning them replaces the real editor and can stall UIA.
+    /// Length alone is not enough: a long compose draft is still the editor.
+    fn looks_like_teams_chat_history(is_teams: bool, name: &str, doc: &str) -> bool {
+        if !is_teams {
+            return false;
+        }
+        if Self::is_placeholder_compose(doc) || Self::is_placeholder_compose(name) {
+            return false;
+        }
+        let lower = doc.to_lowercase();
+        let markers = [
+            "recording is ready",
+            "recording started",
+            "saving recording",
+            "was invited to the meeting",
+            "meeting ended",
+            "recording recording",
+        ];
+        markers.iter().any(|marker| lower.contains(marker))
+    }
+
+    fn looks_like_unfocused_teams_transcript(doc: &str) -> bool {
+        let nonempty_lines = doc.lines().filter(|line| !line.trim().is_empty()).count();
+        nonempty_lines >= 10 && doc.len() >= 400
+    }
+
+    fn clear_uia_editor_cache(&self) {
+        self.edit_hwnd.set(0);
+        self.cached_doc.borrow_mut().clear();
+        self.has_cached_doc.set(false);
+        self.cached_cursor.set(0);
+        *self.saved_element.borrow_mut() = None;
+        self.saved_element_pid.set(0);
+        self.editor_id.borrow_mut().clear();
+    }
+
+    fn element_looks_like_compose(name: &str, doc: &str) -> bool {
+        Self::is_placeholder_compose(name) || Self::is_placeholder_compose(doc)
+    }
+
+    fn looks_like_transient_chrome(name: &str, doc: &str, control_type: i32) -> bool {
+        let name_lower = name.trim().to_lowercase();
+        let doc_lower = doc.trim().to_lowercase();
+        if matches!(
+            control_type,
+            x if x == UIA_MenuControlTypeId.0
+                || x == UIA_MenuItemControlTypeId.0
+                || x == UIA_MenuBarControlTypeId.0
+                || x == UIA_ToolTipControlTypeId.0
+        ) {
+            return true;
+        }
+        if name_lower == "zoom" || doc_lower == "zoom" {
+            return true;
+        }
+        if name_lower.starts_with("spelling")
+            || doc_lower.starts_with("spelling")
+            || name_lower.contains("spelling,")
+            || doc_lower.contains("spelling,")
+        {
+            return true;
+        }
+        if name_lower.contains("actions for new message")
+            || doc_lower.contains("actions for new message")
+        {
+            return true;
+        }
+        false
+    }
+
+    fn element_is_transient_chrome(element: &IUIAutomationElement, doc: &str) -> bool {
+        unsafe {
+            let name = element
+                .CurrentName()
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            let control_type = element
+                .CurrentControlType()
+                .map(|value| value.0)
+                .unwrap_or_default();
+            Self::looks_like_transient_chrome(&name, doc, control_type)
+        }
     }
 
     fn looks_like_slack_window_dump(doc: &str) -> bool {
@@ -115,9 +369,37 @@ impl AccessibilityBridge {
         if !Self::is_visible_text_element(&element) {
             return None;
         }
-        let (raw, doc) = Self::try_read_raw(&element, allow_empty)?;
+        let (mut raw, mut doc) = Self::try_read_raw(&element, allow_empty)?;
+        if Self::element_is_transient_chrome(&element, &doc)
+            || Self::looks_like_object_replacement_chrome(&doc)
+        {
+            bridge_log(&format!(
+                "Rejecting transient UI chrome from UIA: '{}'",
+                doc.chars().take(60).collect::<String>()
+            ));
+            return None;
+        }
+        let element_name = unsafe {
+            element
+                .CurrentName()
+                .map(|value| value.to_string())
+                .unwrap_or_default()
+        };
+        if Self::looks_like_teams_chat_history(self.teams_surface(), &element_name, &doc) {
+            bridge_log(&format!(
+                "Rejecting Teams chat history from UIA: '{}'",
+                doc.chars().take(60).collect::<String>()
+            ));
+            return None;
+        }
+        let placeholder = Self::is_placeholder_compose(&doc);
+        if placeholder {
+            raw.before.clear();
+            raw.after.clear();
+            doc.clear();
+        }
         let is_text_control = Self::is_text_control(&element);
-        if !Self::should_accept_document(&doc, allow_empty, is_text_control)
+        if !Self::should_accept_document(&doc, allow_empty || placeholder, is_text_control)
             || self.should_reject_stale_doc(&doc)
         {
             return None;
@@ -173,21 +455,52 @@ impl AccessibilityBridge {
     fn find_text_element_from_hwnd(&self, uia: &IUIAutomation, hwnd: HWND) -> Option<(RawCursorText, String, IUIAutomationElement, Option<(i32, i32)>)> {
         unsafe {
             let root = uia.ElementFromHandle(hwnd).ok()?;
-            if let Some(found) = self.accept_text_element(root.clone(), false) {
+            let teams = self.teams_surface();
+            let notepad = self.notepad_surface();
+            if let Some(found) = self.accept_text_element(root.clone(), teams) {
                 return Some(found);
             }
 
             let condition = uia.CreateTrueCondition().ok()?;
             let descendants = root.FindAll(TreeScope_Descendants, &condition).ok()?;
             let count = descendants.Length().unwrap_or(0);
-            for i in 0..count.min(100) {
+            let limit = if teams { 250 } else { 100 };
+            let mut fallback = None;
+            for i in 0..count.min(limit) {
                 if let Ok(desc) = descendants.GetElement(i) {
-                    if let Some(found) = self.accept_text_element(desc, false) {
+                    let name = desc
+                        .CurrentName()
+                        .map(|value| value.to_string())
+                        .unwrap_or_default();
+                    let has_focus = desc
+                        .CurrentHasKeyboardFocus()
+                        .map(|value| value.as_bool())
+                        .unwrap_or(false);
+                    if let Some(found) = self.accept_text_element(desc, teams) {
+                        if teams {
+                            if Self::element_looks_like_compose(&name, &found.1) {
+                                return Some(found);
+                            }
+                            if fallback.is_none()
+                                && !Self::looks_like_unfocused_teams_transcript(&found.1)
+                            {
+                                fallback = Some(found);
+                            }
+                            continue;
+                        }
+                        if notepad {
+                            // Inactive tabs stay in the UIA tree. Only the
+                            // focused editor belongs to the current document.
+                            if has_focus {
+                                return Some(found);
+                            }
+                            continue;
+                        }
                         return Some(found);
                     }
                 }
             }
-            None
+            fallback
         }
     }
 
@@ -336,6 +649,24 @@ impl AccessibilityBridge {
         Some((format!("uia:{}", start_char), text, start_char))
     }
 
+    fn paragraph_id_for_offset(&self, start_char: usize) -> String {
+        let editor = self.editor_id.borrow();
+        if editor.is_empty() {
+            format!("uia:{start_char}")
+        } else {
+            format!("uia:{}:{start_char}", *editor)
+        }
+    }
+
+    fn paragraph_window_from_cached_with_id(
+        &self,
+        doc: &str,
+        cursor: usize,
+    ) -> Option<(String, String, usize)> {
+        let (_, text, start_char) = Self::paragraph_window_from_cached(doc, cursor)?;
+        Some((self.paragraph_id_for_offset(start_char), text, start_char))
+    }
+
     /// Get raw text from the user's text field. Strategy:
     /// 1. If fg_hwnd PID changed (user switched apps), clear saved element
     /// 2. Try GetFocusedElement() — if it's a text field, save it and read
@@ -352,7 +683,11 @@ impl AccessibilityBridge {
                 let mut fg_pid = 0u32;
                 GetWindowThreadProcessId(HWND(fg_hwnd_val as *mut _), Some(&mut fg_pid));
                 let saved_pid = self.saved_element_pid.get();
-                if saved_pid != 0 && fg_pid != 0 && fg_pid != saved_pid {
+                let saved_belongs = (fg_pid != 0 && Self::process_is_descendant_of(saved_pid, fg_pid))
+                    || self.saved_element.borrow().as_ref().is_some_and(|element| {
+                        Self::native_window_belongs_to_foreground(element, fg_hwnd_val)
+                    });
+                if saved_pid != 0 && fg_pid != 0 && fg_pid != saved_pid && !saved_belongs {
                     bridge_log(&format!("App changed: pid {} → {} — clearing saved element", saved_pid, fg_pid));
                     *self.saved_element.borrow_mut() = None;
                     self.saved_element_pid.set(0);
@@ -360,15 +695,35 @@ impl AccessibilityBridge {
             }
 
             // Step 1: Try GetFocusedElement — accept only if it's a text field (<100K)
+            let mut focused_is_chrome = false;
             if let Ok(focused) = uia.GetFocusedElement() {
                 let focused_pid = focused.CurrentProcessId().unwrap_or(0) as u32;
+                let mut fg_pid = 0u32;
+                if fg_hwnd_val != 0 {
+                    GetWindowThreadProcessId(HWND(fg_hwnd_val as *mut _), Some(&mut fg_pid));
+                }
                 if focused_pid != our_pid && focused_pid != 0 {
-                    if let Some((raw, doc, element, caret)) = self.accept_text_element(focused, true) {
+                    let belongs_to_fg_window =
+                        Self::native_window_belongs_to_foreground(&focused, fg_hwnd_val);
+                    if !Self::focused_element_belongs_to_foreground_surface(
+                        focused_pid,
+                        fg_pid,
+                        belongs_to_fg_window,
+                    ) {
+                        bridge_log(&format!(
+                            "Ignoring focused UIA element from pid {} while foreground pid is {}",
+                            focused_pid, fg_pid
+                        ));
+                    } else if Self::element_is_transient_chrome(&focused, "") {
+                        focused_is_chrome = true;
+                        bridge_log("Focused UIA element is transient chrome; keeping last real editor");
+                    } else if let Some((raw, doc, element, caret)) = self.accept_text_element(focused, true) {
                         bridge_log(&format!("Focused text field: '{}' ({} chars)",
                             {let mut e=60.min(doc.len()); while e>0 && !doc.is_char_boundary(e){e-=1;} &doc[..e]}, doc.len()));
                         self.cached_cursor.set(raw.before.chars().count());
                         *self.cached_doc.borrow_mut() = doc;
                         self.has_cached_doc.set(true);
+                        *self.editor_id.borrow_mut() = self.current_editor_id(Some(&element));
                         *self.saved_element.borrow_mut() = Some(element);
                         self.saved_element_pid.set(focused_pid);
                         return Some((raw, caret));
@@ -376,36 +731,29 @@ impl AccessibilityBridge {
                 }
             }
 
-            // Step 2: Focused element was wrong — discover the edit element
-            // under the foreground HWND. Win11 Notepad can initially expose
-            // only a container until another UI event nudges UIA.
-            if fg_hwnd_val != 0 {
-                let mut fg_pid = 0u32;
-                GetWindowThreadProcessId(HWND(fg_hwnd_val as *mut _), Some(&mut fg_pid));
-                if fg_pid != our_pid && fg_pid != 0 {
-                    if let Some((raw, doc, element, caret)) =
-                        self.find_text_element_from_hwnd(&uia, HWND(fg_hwnd_val as *mut _))
-                    {
-                        bridge_log(&format!("HWND text field: '{}' ({} chars)",
-                            {let mut e=60.min(doc.len()); while e>0 && !doc.is_char_boundary(e){e-=1;} &doc[..e]}, doc.len()));
-                        self.cached_cursor.set(raw.before.chars().count());
-                        *self.cached_doc.borrow_mut() = doc;
-                        self.has_cached_doc.set(true);
-                        *self.saved_element.borrow_mut() = Some(element);
-                        self.saved_element_pid.set(fg_pid);
-                        return Some((raw, caret));
-                    }
-                }
+            if focused_is_chrome && !self.has_cached_doc.get() {
+                return None;
             }
 
-            // Step 3: Focused element was wrong — re-read from saved element
-            // This gives us LIVE text even when the terminal has focus
+            // Step 2: Focused element was wrong — re-read from saved element
+            // before searching the HWND. Multi-tab Notepad still exposes
+            // inactive editors, so a tree walk can pick the wrong document.
             let saved = self.saved_element.borrow().clone();
             if let Some(ref element) = saved {
                 if !Self::is_visible_text_element(element) {
                     bridge_log("Saved element hidden/offscreen - clearing");
                 } else if let Some((raw, doc)) = Self::try_read_raw(element, true) {
-                    if !self.should_reject_stale_doc(&doc) {
+                    if Self::looks_like_object_replacement_chrome(&doc)
+                        || Self::element_is_transient_chrome(element, &doc)
+                    {
+                        bridge_log("Saved element is transient chrome - keeping search");
+                    } else if Self::looks_like_teams_chat_history(
+                        self.teams_surface(),
+                        "",
+                        &doc,
+                    ) {
+                        bridge_log("Saved element is Teams chat history - keeping search");
+                    } else if !self.should_reject_stale_doc(&doc) {
                         bridge_log(&format!("Saved element re-read: '{}' ({} chars)",
                             {let mut e=60.min(doc.len()); while e>0 && !doc.is_char_boundary(e){e-=1;} &doc[..e]}, doc.len()));
                         let caret = Self::estimate_caret_from_element(element, &raw.before);
@@ -420,6 +768,30 @@ impl AccessibilityBridge {
                 drop(saved);
                 *self.saved_element.borrow_mut() = None;
                 self.saved_element_pid.set(0);
+            }
+
+            // Step 3: Discover the edit element under the foreground HWND.
+            // Win11 Notepad can initially expose only a container until
+            // another UI event nudges UIA. Skip this while a menu/flyout is
+            // focused so chrome cannot replace the real editor document.
+            if !focused_is_chrome && fg_hwnd_val != 0 {
+                let mut fg_pid = 0u32;
+                GetWindowThreadProcessId(HWND(fg_hwnd_val as *mut _), Some(&mut fg_pid));
+                if fg_pid != our_pid && fg_pid != 0 {
+                    if let Some((raw, doc, element, caret)) =
+                        self.find_text_element_from_hwnd(&uia, HWND(fg_hwnd_val as *mut _))
+                    {
+                        bridge_log(&format!("HWND text field: '{}' ({} chars)",
+                            {let mut e=60.min(doc.len()); while e>0 && !doc.is_char_boundary(e){e-=1;} &doc[..e]}, doc.len()));
+                        self.cached_cursor.set(raw.before.chars().count());
+                        *self.cached_doc.borrow_mut() = doc;
+                        self.has_cached_doc.set(true);
+                        *self.editor_id.borrow_mut() = self.current_editor_id(Some(&element));
+                        *self.saved_element.borrow_mut() = Some(element);
+                        self.saved_element_pid.set(fg_pid);
+                        return Some((raw, caret));
+                    }
+                }
             }
 
             None
@@ -835,15 +1207,14 @@ impl TextBridge for AccessibilityBridge {
                 let cursor = raw.before.chars().count();
                 ctx.cursor_doc_offset = Some(cursor);
                 let cached = self.cached_doc.borrow();
-                if let Some((para_id, _, _)) = Self::paragraph_window_from_cached(cached.as_str(), cursor) {
+                if let Some((para_id, _, _)) = self.paragraph_window_from_cached_with_id(cached.as_str(), cursor) {
                     ctx.paragraph_id = para_id;
+                } else {
+                    ctx.paragraph_id = self.paragraph_id_for_offset(cursor);
                 }
                 Some(ctx)
             }
-            None => Some(CursorContext {
-                caret_pos: gui_caret,
-                ..Default::default()
-            }),
+            None => None,
         }
     }
 
@@ -903,7 +1274,7 @@ impl TextBridge for AccessibilityBridge {
 
     fn read_paragraph_at(&self, _cursor_offset: usize) -> Option<(String, String, usize)> {
         let cached = self.cached_doc.borrow();
-        Self::paragraph_window_from_cached(cached.as_str(), self.cached_cursor.get())
+        self.paragraph_window_from_cached_with_id(cached.as_str(), self.cached_cursor.get())
     }
 
     fn set_target_hwnd(&self, hwnd: isize) {
@@ -920,14 +1291,73 @@ impl TextBridge for AccessibilityBridge {
                 self.fg_hwnd.get(),
                 hwnd
             ));
-            self.edit_hwnd.set(0);
-            self.cached_doc.borrow_mut().clear();
-            self.has_cached_doc.set(false);
-            self.cached_cursor.set(0);
-            *self.saved_element.borrow_mut() = None;
-            self.saved_element_pid.set(0);
+            self.clear_uia_editor_cache();
         }
         self.fg_hwnd.set(hwnd);
+    }
+
+    fn set_fg_title(&self, title: &str) {
+        let previous = self.fg_title.borrow().clone();
+        if previous == title {
+            return;
+        }
+        *self.fg_title.borrow_mut() = title.to_string();
+        let notepad_typing = self.notepad_surface()
+            && crate::platform::notepad_title_change_is_typing(&previous, title);
+        if notepad_typing {
+            return;
+        }
+        bridge_log(&format!(
+            "Foreground title changed: '{}' → '{}' — clearing cached UIA text",
+            previous.chars().take(40).collect::<String>(),
+            title.chars().take(40).collect::<String>()
+        ));
+        self.clear_uia_editor_cache();
+    }
+
+    fn set_fg_exe(&self, exe: &str) {
+        let exe = exe.trim().to_ascii_lowercase();
+        if *self.fg_exe.borrow() != exe {
+            *self.fg_exe.borrow_mut() = exe;
+        }
+    }
+
+    fn peek_editor_identity(&self) -> Option<String> {
+        unsafe {
+            let saved = self.editor_id.borrow().clone();
+            let saved_or_none = |saved: String| if saved.is_empty() { None } else { Some(saved) };
+            let uia = match crate::platform::windows::cached_uia() {
+                Some(uia) => uia,
+                None => return saved_or_none(saved),
+            };
+            let focused = match uia.GetFocusedElement() {
+                Ok(focused) => focused,
+                Err(_) => return saved_or_none(saved),
+            };
+            let focused_pid = focused.CurrentProcessId().unwrap_or(0) as u32;
+            let our_pid = std::process::id();
+            let mut fg_pid = 0u32;
+            let fg_hwnd_val = self.fg_hwnd.get();
+            if fg_hwnd_val != 0 {
+                GetWindowThreadProcessId(HWND(fg_hwnd_val as *mut _), Some(&mut fg_pid));
+            }
+            // Spell's overlay and other processes must not look like an editor change.
+            let belongs_to_fg_window =
+                Self::native_window_belongs_to_foreground(&focused, fg_hwnd_val);
+            if focused_pid == 0
+                || focused_pid == our_pid
+                || !Self::focused_element_belongs_to_foreground_surface(
+                    focused_pid,
+                    fg_pid,
+                    belongs_to_fg_window,
+                )
+                || Self::element_is_transient_chrome(&focused, "")
+                || !Self::is_text_control(&focused)
+            {
+                return saved_or_none(saved);
+            }
+            Some(self.current_editor_id(Some(&focused)))
+        }
     }
 }
 
@@ -1209,6 +1639,95 @@ mod tests {
             &"x".repeat(100_000),
             true,
             true,
+        ));
+    }
+
+    #[test]
+    fn transient_chrome_is_not_treated_as_the_document() {
+        assert!(AccessibilityBridge::looks_like_transient_chrome("Zoom", "Zoom", 0));
+        assert!(AccessibilityBridge::looks_like_transient_chrome(
+            "Spelling",
+            "Spelling, butikkvindauga",
+            0
+        ));
+        assert!(AccessibilityBridge::looks_like_transient_chrome(
+            "Actions for new message",
+            "Actions for new message",
+            0
+        ));
+        assert!(!AccessibilityBridge::looks_like_transient_chrome(
+            "Type a message",
+            "Type a message",
+            0
+        ));
+        assert!(AccessibilityBridge::is_placeholder_compose("Type a message"));
+        assert!(AccessibilityBridge::looks_like_object_replacement_chrome("\u{fffc}\u{fffc}\u{fffc}"));
+        assert!(!AccessibilityBridge::looks_like_object_replacement_chrome(
+            "Dette er notatbokSwitchA i Notepad."
+        ));
+    }
+
+    #[test]
+    fn focused_element_from_another_process_is_ignored() {
+        assert!(AccessibilityBridge::focused_element_belongs_to_foreground(12732, 12732));
+        assert!(AccessibilityBridge::focused_element_belongs_to_foreground(4272, 0));
+        assert!(!AccessibilityBridge::focused_element_belongs_to_foreground(4272, 12732));
+        assert!(AccessibilityBridge::focused_element_belongs_to_foreground_surface(
+            24272, 33508, true
+        ));
+        assert!(!AccessibilityBridge::focused_element_belongs_to_foreground_surface(
+            4272, 12732, false
+        ));
+    }
+
+    #[test]
+    fn teams_chat_history_is_not_treated_as_the_compose_box() {
+        assert!(AccessibilityBridge::is_teams_surface(
+            "ms-teams.exe",
+            "MS Team : Technical"
+        ));
+        assert!(AccessibilityBridge::looks_like_teams_chat_history(
+            true,
+            "Chat",
+            "Umair Kardar was invited to the meeting.\n7:14 Recording started\nSaving recording. Recording Recording"
+        ));
+        assert!(!AccessibilityBridge::looks_like_teams_chat_history(
+            true,
+            "Type a message",
+            "Type a message"
+        ));
+        assert!(!AccessibilityBridge::looks_like_teams_chat_history(
+            true,
+            "Type a message",
+            "Forige laurdag var eg på besøkje"
+        ));
+        let long_draft = (0..12)
+            .map(|i| format!("Dette er linje {i} i eit langt utkast med nok tekst til aa overstige fire hundre teikn."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(long_draft.len() >= 400);
+        assert!(!AccessibilityBridge::looks_like_teams_chat_history(
+            true,
+            "Type a message",
+            &long_draft
+        ));
+        assert!(AccessibilityBridge::looks_like_unfocused_teams_transcript(&long_draft));
+        assert!(!AccessibilityBridge::looks_like_teams_chat_history(
+            false,
+            "Text editor",
+            "dasdfsdsdfg fdgsdfg dsfgdf sdfg ddgdf dfg dsf"
+        ));
+        assert!(AccessibilityBridge::element_looks_like_compose(
+            "Type a message",
+            ""
+        ));
+        assert!(crate::platform::notepad_title_change_is_typing(
+            "Untitled - Notepad",
+            "*hello - Notepad"
+        ));
+        assert!(!crate::platform::notepad_title_change_is_typing(
+            "*dasdfsdsdfg - Notepad",
+            "Untitled - Notepad"
         ));
     }
 }

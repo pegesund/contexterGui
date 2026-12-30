@@ -681,6 +681,31 @@ fn sentence_occurrences_with_offsets(
         .collect()
 }
 
+/// Check the caret sentence before the rest of the paragraph so the first
+/// underline can appear without waiting for every later sentence.
+fn sentence_check_order(
+    occurrences: &[(String, usize)],
+    cursor_offset: Option<usize>,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..occurrences.len()).collect();
+    let Some(cursor) = cursor_offset else {
+        return order;
+    };
+    let caret_idx = occurrences.iter().position(|(sentence, doc_offset)| {
+        let end = doc_offset.saturating_add(sentence.chars().count());
+        cursor >= *doc_offset && cursor <= end
+    }).or_else(|| {
+        occurrences
+            .iter()
+            .rposition(|(_, doc_offset)| *doc_offset <= cursor)
+    });
+    if let Some(idx) = caret_idx {
+        order.retain(|i| *i != idx);
+        order.insert(0, idx);
+    }
+    order
+}
+
 fn writing_error_has_visible_panel_text(e: &WritingError) -> bool {
     match e.category {
         ErrorCategory::Spelling => {
@@ -982,6 +1007,78 @@ fn browser_route_key(paragraph_id: &str) -> Option<&str> {
     route_and_offset.rsplit_once(':').map(|(route, _)| route)
 }
 
+/// UIA paragraph IDs are `uia:{editor}:{offset}` (or the legacy `uia:{offset}`).
+/// The editor prefix must change when Teams chats or Notepad tabs change so two
+/// documents cannot share the same `uia:0` error rows.
+fn uia_route_key(paragraph_id: &str) -> Option<&str> {
+    let rest = paragraph_id.strip_prefix("uia:")?;
+    Some(rest.rsplit_once(':').map(|(route, _)| route).unwrap_or(rest))
+}
+
+fn normalize_window_title(title: &str) -> String {
+    title.trim().trim_start_matches('*').trim().to_string()
+}
+
+fn editor_identity_key(pid: u32, hwnd: isize, title: &str, focused: &str) -> String {
+    format!("{pid}:{hwnd}:{}:{focused}", normalize_window_title(title))
+}
+
+fn notepad_same_pid_tab_switched(previous_title: &str, next_title: &str) -> bool {
+    !previous_title.is_empty()
+        && normalize_window_title(previous_title) != normalize_window_title(next_title)
+        && !platform::notepad_title_change_is_typing(previous_title, next_title)
+}
+
+fn writing_editor_changed(previous: &str, next: &str) -> bool {
+    !previous.is_empty() && !next.is_empty() && previous != next
+}
+
+/// Notepad can publish the window key before the focused editor id is known.
+/// Filling that missing suffix is the same document, not a tab switch.
+fn writing_editor_identity_refined(previous: &str, next: &str) -> bool {
+    previous.ends_with(':') && next.starts_with(previous) && next.len() > previous.len()
+}
+
+/// Word COM can stay the last successful bridge after focus leaves Word.
+/// The background paragraph probe must not keep scanning Word while another
+/// app is foreground, or Word paragraphs leak into the new surface.
+fn word_bulk_probe_allowed(word_foreground: bool, active_bridge: &str) -> bool {
+    word_foreground && active_bridge == "Word COM"
+}
+
+/// Slack, Explorer, and other non-writing hops must leave the previous
+/// writing route intact so the same editor can be restored later.
+/// Visible errors and `/errors` are suspended separately while that hop
+/// is focused.
+fn pid_switch_clears_writing_route(now_writing_surface: bool) -> bool {
+    now_writing_surface
+}
+
+/// Cursor, Slack, Explorer, and other unsupported apps should hide the
+/// active writing context. Spell's own window keeps the current session
+/// so toolbar clicks still work.
+fn unsupported_foreground_suspends_writing_context(
+    now_our_app: bool,
+    now_writing_surface: bool,
+    now_known_external: bool,
+) -> bool {
+    now_known_external && !now_our_app && !now_writing_surface
+}
+
+/// Restore a parked writing session only when the same editor comes back.
+fn parked_writing_session_matches(
+    parked_pid: u32,
+    parked_editor_key: &str,
+    fg_pid: u32,
+    editor_key: &str,
+) -> bool {
+    parked_pid != 0
+        && parked_pid == fg_pid
+        && (parked_editor_key.is_empty()
+            || editor_key.is_empty()
+            || parked_editor_key == editor_key)
+}
+
 /// Route ownership is stricter than bridge ownership. A Browser bridge can
 /// serve many tabs and editor instances, while macOS Word Add-in and AX are
 /// separate producers even when they target the same foreground application.
@@ -993,7 +1090,9 @@ fn route_key_for_context(bridge_name: &str, paragraph_id: &str, owner_pid: u32) 
         "Word COM" => format!("windows:word-com:{owner_pid}"),
         "Word Add-in" => format!("macos:word-addin:{owner_pid}"),
         "Accessibility (macOS)" => format!("macos:accessibility:{owner_pid}"),
-        "Accessibility" => format!("windows:accessibility:{owner_pid}"),
+        "Accessibility" => uia_route_key(paragraph_id)
+            .map(|route| format!("windows:accessibility:{owner_pid}:{route}"))
+            .unwrap_or_else(|| format!("windows:accessibility:{owner_pid}")),
         other => format!("bridge:{other}:{owner_pid}"),
     }
 }
@@ -1322,6 +1421,10 @@ mod cross_language_barrier_tests {
         error_paragraph_matches_surface,
         find_word_doc_range_at_position, has_mixed_non_titlecase,
         browser_route_key, route_key_for_context, known_word_spelling_variants_for_analyzer,
+        editor_identity_key, writing_editor_changed, writing_editor_identity_refined,
+        notepad_same_pid_tab_switched,
+        word_bulk_probe_allowed, pid_switch_clears_writing_route,
+        unsupported_foreground_suspends_writing_context, parked_writing_session_matches,
         paragraph_id_matches_bridge, is_word_scoped_paragraph_id,
         async_response_matches_active_route,
         grammar_response_sentence_hash, rescore_spelling_response,
@@ -1657,6 +1760,138 @@ mod cross_language_barrier_tests {
             route_key_for_context("Accessibility", "uia:0", 101),
             route_key_for_context("Accessibility", "uia:0", 202),
         );
+        assert_ne!(
+            route_key_for_context("Accessibility", "uia:hwnd-a:0", 101),
+            route_key_for_context("Accessibility", "uia:hwnd-b:0", 101),
+        );
+    }
+
+    #[test]
+    fn same_pid_teams_editor_identity_change_is_a_switch() {
+        let interview = editor_identity_key(32340, 55, "MS Team : Interview", "compose-a");
+        let technical = editor_identity_key(32340, 55, "MS Team : Technical", "compose-b");
+        assert!(writing_editor_changed(&interview, &technical));
+        assert!(!writing_editor_changed(&interview, &interview));
+        assert!(!writing_editor_changed("", &technical));
+        let notepad_window = editor_identity_key(28896, 592118, "notepad", "");
+        let notepad_editor = editor_identity_key(
+            28896,
+            592118,
+            "notepad",
+            "592118:9c0004980199ce19:4d53590c420e00c",
+        );
+        assert!(writing_editor_identity_refined(&notepad_window, &notepad_editor));
+        assert!(!writing_editor_identity_refined(&notepad_editor, &notepad_window));
+        assert!(!writing_editor_identity_refined(&interview, &technical));
+        assert_eq!(
+            editor_identity_key(1, 2, "*Dette er notatbokSwitchA i Notepad. - Notepad", "doc"),
+            editor_identity_key(1, 2, "Dette er notatbokSwitchA i Notepad. - Notepad", "doc"),
+        );
+    }
+
+    #[test]
+    fn notepad_typing_does_not_look_like_a_tab_switch() {
+        assert!(crate::platform::notepad_title_change_is_typing(
+            "Untitled - Notepad",
+            "*dasdfsdsdfg - Notepad",
+        ));
+        assert!(crate::platform::notepad_title_change_is_typing(
+            "*dasdfsdsdfg - Notepad",
+            "*dasdfsdsdfg fdgsdfg - Notepad",
+        ));
+        assert!(!notepad_same_pid_tab_switched(
+            "*dasdfsdsdfg - Notepad",
+            "*dasdfsdsdfg fdgsdfg - Notepad",
+        ));
+        assert!(notepad_same_pid_tab_switched(
+            "*dasdfsdsdfg - Notepad",
+            "Untitled - Notepad",
+        ));
+        assert!(notepad_same_pid_tab_switched(
+            "notes.txt - Notepad",
+            "Untitled - Notepad",
+        ));
+        assert!(notepad_same_pid_tab_switched(
+            "notes.txt - Notepad",
+            "other.txt - Notepad",
+        ));
+        assert_eq!(
+            crate::platform::writing_editor_identity_title(
+                "notepad.exe",
+                "*dasdfsdsdfg - Notepad",
+            ),
+            "notepad",
+        );
+        assert_eq!(
+            editor_identity_key(
+                1,
+                2,
+                &crate::platform::writing_editor_identity_title("notepad.exe", "Untitled - Notepad"),
+                "edit-a",
+            ),
+            editor_identity_key(
+                1,
+                2,
+                &crate::platform::writing_editor_identity_title(
+                    "notepad.exe",
+                    "*typed first line - Notepad",
+                ),
+                "edit-a",
+            ),
+        );
+    }
+
+    #[test]
+    fn word_bulk_probe_requires_word_foreground() {
+        assert!(word_bulk_probe_allowed(true, "Word COM"));
+        assert!(!word_bulk_probe_allowed(false, "Word COM"));
+        assert!(!word_bulk_probe_allowed(true, "Accessibility"));
+    }
+
+    #[test]
+    fn non_writing_hop_does_not_clear_writing_route() {
+        assert!(pid_switch_clears_writing_route(true));
+        assert!(!pid_switch_clears_writing_route(false));
+    }
+
+    #[test]
+    fn unsupported_apps_suspend_visible_writing_context() {
+        assert!(unsupported_foreground_suspends_writing_context(false, false, true));
+        assert!(!unsupported_foreground_suspends_writing_context(false, true, true));
+        assert!(!unsupported_foreground_suspends_writing_context(true, false, false));
+        assert!(!unsupported_foreground_suspends_writing_context(false, false, false));
+    }
+
+    #[test]
+    fn parked_writing_session_restores_only_the_same_editor() {
+        assert!(parked_writing_session_matches(10, "10:1:notepad:edit-a", 10, "10:1:notepad:edit-a"));
+        assert!(!parked_writing_session_matches(10, "10:1:notepad:edit-a", 11, "11:2:notepad:edit-a"));
+        assert!(!parked_writing_session_matches(10, "10:1:notepad:edit-a", 10, "10:1:notepad:edit-b"));
+        assert!(parked_writing_session_matches(10, "", 10, "10:1:notepad:edit-a"));
+        assert!(!parked_writing_session_matches(0, "10:1:notepad:edit-a", 10, "10:1:notepad:edit-a"));
+    }
+
+    #[test]
+    fn incomplete_sentence_cache_is_not_replayable() {
+        let incomplete = CachedSentenceVerdict {
+            pending: 5,
+            errors: vec![CachedSentenceError {
+                is_grammar: false,
+                word: "dasdfsdsdfg".to_string(),
+                suggestion: String::new(),
+                explanation: String::new(),
+                rule_name: "stavefeil".to_string(),
+                error_word: String::new(),
+                position: 0,
+                top_candidates: Vec::new(),
+            }],
+        };
+        assert!(!sentence_cache_entry_replayable(&incomplete));
+        let complete = CachedSentenceVerdict {
+            pending: 0,
+            errors: incomplete.errors.clone(),
+        };
+        assert!(sentence_cache_entry_replayable(&complete));
     }
 
     #[test]
@@ -1859,7 +2094,7 @@ mod bridge_manager_tests {
         addin_change_matches_expected_replacement, addin_cursor_just_finished_word,
         addin_sentence_hash, addin_sentence_is_current,
         grammar_response_sentence_hash, same_sentence_occurrence,
-        sentence_occurrences_with_offsets, BridgeManager, ForegroundRoute,
+        sentence_check_order, sentence_occurrences_with_offsets, BridgeManager, ForegroundRoute,
     };
     use crate::bridge::{CursorContext, TextBridge};
     use crate::platform::{AppKind, ForegroundApp, PlatformServices};
@@ -1885,6 +2120,13 @@ mod bridge_manager_tests {
 
         assert_eq!(occurrences[0].1, 10);
         assert_eq!(occurrences[1].1, 10 + sentence.chars().count() + 1);
+
+        let caret_in_second = occurrences[1].1 + 2;
+        assert_eq!(
+            sentence_check_order(&occurrences, Some(caret_in_second)),
+            vec![1, 0]
+        );
+        assert_eq!(sentence_check_order(&occurrences, None), vec![0, 1]);
         assert!(!same_sentence_occurrence(
             "browser:0",
             sentence,
@@ -2289,6 +2531,89 @@ mod bridge_manager_tests {
         assert!(manager.last_context.as_ref().unwrap().sentence.is_empty());
         assert_eq!(manager.last_user_pid, 42);
     }
+
+    #[test]
+    fn pid_switch_invalidates_active_route_key() {
+        let mut manager = BridgeManager {
+            bridges: vec![Box::new(FixedContextBridge {
+                name: "Accessibility",
+                context: CursorContext::default(),
+            })],
+            last_check: Instant::now(),
+            active_idx: 0,
+            last_user_pid: 7,
+            last_user_was_browser: false,
+            last_context: Some(CursorContext {
+                word: "piza".to_string(),
+                sentence: "Jeg liker piza.".to_string(),
+                ..Default::default()
+            }),
+            bridge_switched: false,
+            bridge_switch_from: String::new(),
+            bridge_switch_to: String::new(),
+            active_route_key: "windows:accessibility:7:editor-a".to_string(),
+            platform: Box::new(TestPlatform),
+            lang_word_id: 1044,
+            browser_extension_seen: false,
+            last_browser_host_repair: None,
+        };
+
+        manager.clear_context();
+
+        assert!(manager.last_context.is_none());
+        assert!(manager.active_route_key.is_empty());
+    }
+
+    struct NoneContextBridge {
+        name: &'static str,
+    }
+
+    impl TextBridge for NoneContextBridge {
+        fn name(&self) -> &str { self.name }
+        fn is_available(&self) -> bool { true }
+        fn read_context(&self) -> Option<CursorContext> { None }
+        fn replace_word(&self, _new_text: &str) -> bool { false }
+    }
+
+    #[test]
+    fn browser_failed_read_returns_no_previous_context() {
+        let mut manager = BridgeManager {
+            bridges: vec![Box::new(NoneContextBridge { name: "Browser" })],
+            last_check: Instant::now(),
+            active_idx: 0,
+            last_user_pid: 9,
+            last_user_was_browser: false,
+            last_context: Some(CursorContext {
+                word: "dokummentA".to_string(),
+                sentence: "Dette er dokummentA.".to_string(),
+                paragraph_id: "42".to_string(),
+                ..Default::default()
+            }),
+            bridge_switched: false,
+            bridge_switch_from: String::new(),
+            bridge_switch_to: String::new(),
+            active_route_key: "windows:word-com:9".to_string(),
+            platform: Box::new(TestPlatform),
+            lang_word_id: 1044,
+            browser_extension_seen: false,
+            last_browser_host_repair: None,
+        };
+        let route = ForegroundRoute::new(
+            ForegroundApp {
+                pid: 42,
+                exe_name: "chrome.exe".to_string(),
+                ..Default::default()
+            },
+            AppKind::Browser,
+        );
+
+        assert!(manager.try_browser_context(&route).is_none());
+        assert!(manager.last_context.is_none());
+        assert_ne!(
+            manager.last_context.as_ref().map(|ctx| ctx.word.as_str()),
+            Some("dokummentA")
+        );
+    }
 }
 
 /// Resolve all language data paths, preferring S3-cached files.
@@ -2682,23 +3007,6 @@ impl BridgeManager {
         }
     }
 
-    fn preselect_browser_bridge(&mut self, fg: &ForegroundRoute) {
-        if !fg.is_browser {
-            return;
-        }
-
-        if let Some(browser_idx) = self.bridges.iter().position(|b| b.name() == "Browser") {
-            if self.active_idx != browser_idx {
-                log!(
-                    "Pre-select Browser bridge (fg={}, was active={})",
-                    fg.app.exe_name,
-                    self.bridges[self.active_idx].name()
-                );
-                self.active_idx = browser_idx;
-            }
-        }
-    }
-
     fn try_word_addin_context(&mut self, fg: &ForegroundRoute) -> Option<CursorContext> {
         // Word Add-in bridge is data-driven (HTTP POST), not foreground-driven.
         // Check it first only while Word owns the active writing context. If
@@ -2742,7 +3050,11 @@ impl BridgeManager {
     fn try_browser_context(&mut self, fg: &ForegroundRoute) -> Option<CursorContext> {
         self.last_user_was_browser = true;
         let browser_idx = self.bridges.iter().position(|b| b.name() == "Browser")?;
-        let ctx = self.bridges[browser_idx].read_context()?;
+        self.bridges[browser_idx].begin_foreground_session();
+        let Some(ctx) = self.bridges[browser_idx].read_context() else {
+            self.last_context = None;
+            return None;
+        };
 
         // Some(empty) is authoritative: BrowserBridge uses it when the active
         // editor was cleared. None still means that no extension payload is
@@ -2782,16 +3094,14 @@ impl BridgeManager {
         for (i, bridge) in self.bridges.iter().enumerate() {
             if bridge.name().contains("Word") {
                 if let Some(ctx) = bridge.read_context() {
-                    if !ctx.word.is_empty() || !ctx.sentence.is_empty() {
-                        if self.active_idx != i {
-                            log!("Bridge switch: {} → Word COM", self.bridges[self.active_idx].name());
-                        }
-                        let owner_pid = self.route_owner_pid(fg);
-                        self.activate_context_route(i, &ctx, owner_pid);
-                        self.last_user_pid = fg.app.pid;
-                        self.last_context = Some(ctx.clone());
-                        return Some(ctx);
+                    if self.active_idx != i {
+                        log!("Bridge switch: {} → Word COM", self.bridges[self.active_idx].name());
                     }
+                    let owner_pid = self.route_owner_pid(fg);
+                    self.activate_context_route(i, &ctx, owner_pid);
+                    self.last_user_pid = fg.app.pid;
+                    self.last_context = Some(ctx.clone());
+                    return Some(ctx);
                 }
                 if Self::word_com_needs_reconnect(bridge.name(), false, bridge.connection_healthy()) {
                     disconnected_com_idx = Some(i);
@@ -2817,7 +3127,16 @@ impl BridgeManager {
         }
         let is_supported = fg.word_is_foreground || fg.is_browser || fg.is_notepad || other_writing_app;
         if !is_supported {
-            return self.last_context.clone();
+            // Explorer, Slack, terminals, and other hops are not writing
+            // surfaces. Do not keep the previous app's context marked live.
+            if !fg.our_window_focused {
+                for bridge in self.bridges.iter() {
+                    if bridge.name() == "Browser" {
+                        bridge.end_foreground_session();
+                    }
+                }
+            }
+            return None;
         }
 
         if fg.is_browser {
@@ -2825,19 +3144,26 @@ impl BridgeManager {
                 return Some(ctx);
             }
             self.maybe_repair_browser_native_host();
-            return self.last_context.clone();
+            self.last_context = None;
+            return None;
+        } else {
+            for bridge in self.bridges.iter() {
+                if bridge.name() == "Browser" {
+                    bridge.end_foreground_session();
+                }
+            }
         }
 
         if fg.word_is_foreground {
             if let Some(ctx) = self.try_word_context(fg) {
                 return Some(ctx);
             }
-            return self.last_context.clone();
+            self.last_context = None;
+            return None;
         }
 
-        // Windows UIA bridge: Notepad + any other UIA-accessible app. Covers
-        // Sticky Notes, WordPad, Mail, search bars, generic Win32 + UWP text
-        // fields.
+        // Windows UIA bridge: Notepad and Teams. Other apps are not writing
+        // surfaces under the allowlist.
         if fg.is_notepad || other_writing_app {
             self.last_user_was_browser = false;
             let accessibility_idx = self.bridges
@@ -2846,6 +3172,8 @@ impl BridgeManager {
             for bridge in self.bridges.iter() {
                 if bridge.name() == "Accessibility" {
                     bridge.set_fg_hwnd(fg.app.handle);
+                    bridge.set_fg_exe(&fg.app.exe_name);
+                    bridge.set_fg_title(&fg.app.title);
                 }
             }
             if let Some(i) = accessibility_idx {
@@ -2867,7 +3195,8 @@ impl BridgeManager {
             }
         }
 
-        self.last_context.clone()
+        self.last_context = None;
+        None
     }
 
     #[cfg(target_os = "macos")]
@@ -2987,7 +3316,6 @@ impl BridgeManager {
         self.maybe_late_connect_word_bridge();
         let fg = self.foreground_route();
         self.log_foreground_change(&fg);
-        self.preselect_browser_bridge(&fg);
 
         if let Some(ctx) = self.try_word_addin_context(&fg) {
             return Some(ctx);
@@ -3028,6 +3356,7 @@ impl BridgeManager {
     fn clear_context(&mut self) {
         self.last_context = None;
         self.last_user_was_browser = false;
+        self.active_route_key.clear();
     }
 
     fn request_word_rescan(&self) {
@@ -3035,7 +3364,10 @@ impl BridgeManager {
             if bridge.name() == "Word Add-in" {
                 log!("Word Add-in: queued focus rescan");
                 bridge.push_reply_urgent(r#"{"action":"rescan"}"#);
-                break;
+            }
+            if bridge.name() == "Word COM" {
+                log!("Word COM: queued focus rescan");
+                bridge.request_rescan();
             }
         }
     }
@@ -3748,6 +4080,13 @@ struct ContextApp {
     /// Window title of the last foreground Word window, used to detect
     /// document switches (Document1 → Document2) and clear stale errors.
     prev_word_title: String,
+    /// Last writing-surface editor identity: pid, HWND, title, and focused
+    /// editor. Same-pid Teams chats and Notepad tabs change this without a
+    /// process switch.
+    prev_editor_key: String,
+    /// Last writing-surface window title. Notepad tab switches still need the
+    /// live caption even though editor identity omits volatile first-line titles.
+    prev_writing_title: String,
     /// Pid of the last foreground EXTERNAL app (i.e. not our own Spell
     /// window). Used to detect cross-app switches so the BERT completion
     /// popup clears its stale prefix matches when the user moves between
@@ -3757,6 +4096,13 @@ struct ContextApp {
     /// PID of the last foreground writing surface. This intentionally skips
     /// transient non-writing foregrounds like Explorer and Task Switching.
     prev_writing_fg_pid: u32,
+    /// True while Cursor, Slack, or another unsupported app is focused.
+    /// Visible errors stay hidden until the same writing editor returns.
+    writing_context_suspended: bool,
+    parked_writing_pid: u32,
+    parked_editor_key: String,
+    parked_writing_errors: Vec<WritingError>,
+    parked_last_context: Option<CursorContext>,
     /// Whether the previous foreground writing surface was Word. A switch that
     /// involves Word on either side keeps Word error state (partial clear).
     prev_writing_fg_was_word: bool,
@@ -4293,6 +4639,7 @@ impl ContextApp {
         self.pending_consonant_checks.clear();
         self.focused_error_idx = None;
         self.last_spell_checked_word.clear();
+        self.held_grammar.clear();
     }
 
     /// Reset all error/spelling/grammar state when the user switches to a
@@ -4300,9 +4647,91 @@ impl ContextApp {
     fn clear_for_app_switch(&mut self) {
         self.clear_route_analysis_state();
         self.manager.clear_context();
+        self.drop_parked_writing_context();
         self.last_poll = Instant::now()
             .checked_sub(self.poll_interval)
             .unwrap_or_else(Instant::now);
+    }
+
+    fn drop_parked_writing_context(&mut self) {
+        self.writing_context_suspended = false;
+        self.parked_writing_pid = 0;
+        self.parked_editor_key.clear();
+        self.parked_writing_errors.clear();
+        self.parked_last_context = None;
+    }
+
+    /// Hide the active writing session while an unsupported app is focused.
+    /// The parked editor can be restored later; it must not stay live in
+    /// `/errors`, tips, or Word underlines.
+    fn suspend_writing_context_for_unsupported_app(&mut self) {
+        if self.writing_context_suspended {
+            return;
+        }
+        log!(
+            "Unsupported foreground — suspending writing context for pid {}",
+            self.prev_writing_fg_pid
+        );
+        let _ = self.manager.clear_all_error_underlines();
+        if let Some(word) = self.manager.word_bridge() {
+            let _ = word.clear_all_error_underlines();
+        }
+        for error in &mut self.writing_errors {
+            error.underlined = false;
+        }
+        self.parked_writing_errors = std::mem::take(&mut self.writing_errors);
+        self.parked_writing_pid = self.prev_writing_fg_pid;
+        self.parked_editor_key = self.prev_editor_key.clone();
+        self.parked_last_context = self.manager.last_context.clone();
+        self.manager.last_context = None;
+        self.writing_context_suspended = true;
+        self.completions.clear();
+        self.open_completions.clear();
+        self.focused_error_idx = None;
+        self.context = Default::default();
+    }
+
+    fn restore_parked_writing_context(&mut self) {
+        log!(
+            "Restoring writing context for pid {} editor '{}'",
+            self.parked_writing_pid,
+            trunc(&self.parked_editor_key, 60)
+        );
+        self.writing_errors = std::mem::take(&mut self.parked_writing_errors);
+        self.manager.last_context = self.parked_last_context.take();
+        self.drop_parked_writing_context();
+        self.last_poll = Instant::now()
+            .checked_sub(self.poll_interval)
+            .unwrap_or_else(Instant::now);
+        self.sync_error_underlines();
+    }
+
+    fn resume_or_drop_parked_writing_context(&mut self, fg_pid: u32, editor_key: &str) {
+        if !self.writing_context_suspended {
+            return;
+        }
+        if parked_writing_session_matches(
+            self.parked_writing_pid,
+            &self.parked_editor_key,
+            fg_pid,
+            editor_key,
+        ) {
+            self.restore_parked_writing_context();
+            return;
+        }
+        log!(
+            "Dropping parked writing context: parked pid {} editor '{}' → pid {} editor '{}'",
+            self.parked_writing_pid,
+            trunc(&self.parked_editor_key, 40),
+            fg_pid,
+            trunc(editor_key, 40)
+        );
+        let same_pid_other_editor = self.parked_writing_pid != 0 && self.parked_writing_pid == fg_pid;
+        self.drop_parked_writing_context();
+        if same_pid_other_editor {
+            self.clear_route_analysis_state();
+            self.manager.clear_context();
+        }
     }
 
     fn cached_word_for_space_tts(&self) -> Option<String> {
@@ -4681,8 +5110,15 @@ impl ContextApp {
             startup_total: 1, // completer only
             prev_fg_was_browser: false,
             prev_word_title: String::new(),
+            prev_editor_key: String::new(),
+            prev_writing_title: String::new(),
             prev_fg_pid: 0,
             prev_writing_fg_pid: 0,
+            writing_context_suspended: false,
+            parked_writing_pid: 0,
+            parked_editor_key: String::new(),
+            parked_writing_errors: Vec::new(),
+            parked_last_context: None,
             prev_writing_fg_was_word: false,
             suppress_errors: false,
             prev_was_writing_app: None,
@@ -5891,7 +6327,11 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
                             &self.manager.active_route_key,
                             &pending.route_key,
                         ) {
-                            self.settle_spelling_bert_cache_pending(&pending);
+                            // Do not decrement the sentence-cache pending
+                            // counter. Settling here marked a half-finished
+                            // verdict replayable after a context switch, so
+                            // returning to Notepad restored only the words
+                            // whose BERT jobs had already completed.
                             log!(
                                 "Stale spelling BERT response discarded: route response='{}' active='{}' word='{}'",
                                 pending.route_key,
@@ -7242,6 +7682,145 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
         }
     }
 
+    /// Surface unknown words from the dictionary before SWI grammar returns.
+    /// Uses the same unknown-word detector and visibility filters as the
+    /// grammar response path, so the early underline matches the later verdict.
+    fn fast_surface_unknown_words(
+        &mut self,
+        sentence: &str,
+        doc_offset: usize,
+        para_id: &str,
+        doc_text: &str,
+    ) -> Vec<DeferredSpellingPush> {
+        let Some(analyzer) = self.analyzer.clone() else {
+            return Vec::new();
+        };
+        let tokens = analyzer.analyze(sentence);
+        let compound = |word: &str| nostos_cognio::grammar::is_novel_compound(&analyzer, word);
+        let unknowns = nostos_cognio::grammar::find_unknown_words_full(
+            &analyzer,
+            &tokens,
+            sentence,
+            None,
+            doc_text,
+            Some(&compound),
+        );
+        let mut unknown_items: Vec<(String, usize)> = unknowns
+            .iter()
+            .map(|unk| {
+                let display_word = word_token_at_position(sentence, &unk.word, unk.position)
+                    .unwrap_or_else(|| unk.word.clone());
+                (display_word, unk.position)
+            })
+            .collect();
+        let mut unknown_lowers: std::collections::HashSet<String> = unknown_items
+            .iter()
+            .map(|(word, _)| word.to_lowercase())
+            .collect();
+        let mut token_position = 0usize;
+        for token in sentence.split_whitespace() {
+            let clean = clean_word_token(token);
+            if clean.is_empty() {
+                continue;
+            }
+            let lower = clean.to_lowercase();
+            if !unknown_lowers.contains(&lower)
+                && self.should_force_cased_unknown_spelling(clean, sentence)
+            {
+                unknown_lowers.insert(lower);
+                unknown_items.push((clean.to_string(), token_position));
+            }
+            token_position += 1;
+        }
+
+        let mut surfaced = Vec::new();
+        for (unk_word, unk_position) in unknown_items {
+            if !self.should_surface_unknown_spelling_word(&unk_word, sentence)
+                && !self.should_force_cased_unknown_spelling(&unk_word, sentence)
+            {
+                continue;
+            }
+            let deferred = DeferredSpellingPush {
+                explanation: self.language.ui_word_not_in_dict(&unk_word),
+                word: unk_word,
+                sentence: sentence.to_string(),
+                paragraph_id: para_id.to_string(),
+                doc_offset,
+                position: unk_position,
+            };
+            if self.deferred_spelling_was_dismissed(&deferred) {
+                continue;
+            }
+            let already_pending = self.pending_spelling_bert.iter().any(|p| {
+                p.deferred_push.as_ref().map_or(false, |d| {
+                    d.word.eq_ignore_ascii_case(&deferred.word)
+                        && d.position == deferred.position
+                        && same_sentence_occurrence(
+                            &d.paragraph_id,
+                            &d.sentence,
+                            d.doc_offset,
+                            &deferred.paragraph_id,
+                            &deferred.sentence,
+                            deferred.doc_offset,
+                        )
+                })
+            });
+            if already_pending {
+                continue;
+            }
+            if self.push_unranked_spelling_error(&deferred) {
+                log!(
+                    "  fast spelling underline: '{}' (before grammar, para={})",
+                    deferred.word,
+                    trunc(para_id, 10)
+                );
+            }
+            surfaced.push(deferred);
+        }
+        surfaced
+    }
+
+    /// Publish the current writing errors to `/errors` and the active bridges.
+    /// Called as soon as dictionary underlines exist, so a later grammar poll
+    /// cannot hide those marks until ranking starts.
+    fn publish_writing_errors_json(&mut self) {
+        let active_error_bridge = self.manager.active_bridge_name().to_string();
+        let macos_word_foreground = self.macos_word_error_scope_active();
+        let json = if self.writing_context_suspended {
+            "[]".to_string()
+        } else {
+            format!("[{}]", self.writing_errors.iter()
+            .filter(|e| {
+                !e.ignored
+                    && error_paragraph_matches_surface(
+                        &e.paragraph_id,
+                        &active_error_bridge,
+                        macos_word_foreground,
+                    )
+                    && writing_error_has_visible_panel_text(e)
+            })
+            .map(|e| {
+                let cat = match e.category {
+                    ErrorCategory::Spelling => "spelling",
+                    ErrorCategory::Grammar => "grammar",
+                    ErrorCategory::SentenceBoundary => "sentence_boundary",
+                };
+                format!(r#"{{"category":"{}","word":"{}","suggestion":"{}","rule":"{}","sentence":"{}","paragraph_id":"{}","doc_offset":{}}}"#,
+                    cat, escape_json_str(&e.word), escape_json_str(&e.suggestion),
+                    escape_json_str(&e.rule_name), escape_json_str(&e.sentence_context),
+                    escape_json_str(&e.paragraph_id), e.doc_offset)
+            })
+            .collect::<Vec<_>>()
+            .join(","))
+        };
+        for bridge in &self.manager.bridges {
+            bridge.update_errors_json(&json);
+        }
+        if let Ok(mut shared) = self.shared_errors_json.lock() {
+            *shared = json;
+        }
+    }
+
     /// Process a single paragraph read via COM — mirrors process_addin_changed_paragraphs for Mac.
     /// Called on each keystroke with the paragraph at cursor. Only reprocesses if text changed.
     fn process_com_changed_paragraph(
@@ -7351,6 +7930,8 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
         let sentences = sentences;
         let sentence_occurrences =
             sentence_occurrences_with_offsets(&clean_text, &sentences, char_start);
+        let sentence_order = sentence_check_order(&sentence_occurrences, cursor_offset);
+        let fast_doc_text = self.last_doc_text.clone();
         let new_hashes: Vec<u64> = sentence_occurrences
             .iter()
             .map(|(sentence, doc_offset)| {
@@ -7396,8 +7977,11 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
         // already has surrounding prose and the user expects feedback without
         // pressing space.
         let mut any_replayed = false;
-        if let Some(actor) = &self.grammar_actor {
-            for (sentence_text, doc_offset) in &sentence_occurrences {
+        let mut fast_painted = false;
+        let grammar_user_words = self.user_dict.as_ref().map_or(vec![], |ud| ud.list_words());
+        if self.grammar_actor.is_some() {
+            for idx in sentence_order {
+                let (sentence_text, doc_offset) = &sentence_occurrences[idx];
                 let sent_h = hash_str(&format!("{}|{}|{}", para_id, doc_offset, sentence_text));
                 let is_complete = sentence_text.ends_with('.') || sentence_text.ends_with('!')
                     || sentence_text.ends_with('?') || sentence_text.ends_with(':');
@@ -7508,19 +8092,44 @@ C:\\onnxruntime\\onnxruntime-win-x64-1.24.4\\lib\\onnxruntime.dll"
                     continue;
                 }
 
-                let uw = self.user_dict.as_ref().map_or(vec![], |ud| ud.list_words());
-                actor.check_sentence_with_doc(
+                // Dictionary pass first: SWI grammar currently runs before
+                // unknown-word detection, so the underline used to wait for
+                // the full sentence check. Surface the same unknown words
+                // now, then let grammar and BERT catch up.
+                let newly = self.fast_surface_unknown_words(
                     sentence_text,
                     *doc_offset,
                     &para_id,
-                    0,
-                    &self.last_doc_text,
-                    &uw,
-                    &self.manager.active_route_key,
+                    &fast_doc_text,
                 );
+                if !newly.is_empty() {
+                    fast_painted = true;
+                    // Show the caret sentence underline before the rest of
+                    // the paragraph is scanned. Ranking still starts from the
+                    // grammar response, after these marks are already visible.
+                    self.sync_error_underlines();
+                    self.publish_writing_errors_json();
+                }
+                // Start SWI on this sentence now. Waiting until every later
+                // sentence has been scanned would delay grammar and ranking.
                 self.grammar_inflight.insert(sent_h);
-                log!("Grammar send (COM): '{}' (para={} doc_off={})", trunc(sentence_text, 50), trunc(&para_id, 10), doc_offset);
+                if let Some(actor) = &self.grammar_actor {
+                    actor.check_sentence_with_doc(
+                        sentence_text,
+                        *doc_offset,
+                        &para_id,
+                        0,
+                        &fast_doc_text,
+                        &grammar_user_words,
+                        &self.manager.active_route_key,
+                    );
+                    log!("Grammar send (COM): '{}' (para={} doc_off={})", trunc(sentence_text, 50), trunc(&para_id, 10), doc_offset);
+                }
             }
+        }
+        if fast_painted {
+            self.sync_error_underlines();
+            self.publish_writing_errors_json();
         }
 
         // Store new sentence hashes
@@ -8923,6 +9532,7 @@ self.grammar_queue.clear();
         // methods like find_spelling_suggestions.
         let mut unknown_words_to_rank: Vec<(DeferredSpellingPush, Vec<String>)> = Vec::new();
         let mut known_variant_checks_to_send: Vec<(String, Vec<String>, String, String, usize)> = Vec::new();
+        let mut variant_scan_responses: Vec<(String, String, usize)> = Vec::new();
         let mut cache_dirty = false;
 
         while let Some(resp) = actor.try_recv() {
@@ -9006,7 +9616,6 @@ self.grammar_queue.clear();
             ));
 
             let mut added_casing_error = false;
-            let mut added_known_variant_check = false;
             let mut seen_casing_words = std::collections::HashSet::new();
             for token in resp.sentence.split_whitespace() {
                 let clean = clean_word_token(token);
@@ -9074,76 +9683,14 @@ self.grammar_queue.clear();
                 cache_dirty = true;
             }
 
-            // Handle grammar errors — only for complete sentences (ends with punctuation)
-            let mut seen_variant_words = std::collections::HashSet::new();
-            for token in resp.sentence.split_whitespace() {
-                let clean = clean_word_token(token);
-                if clean.is_empty() {
-                    continue;
-                }
-                let clean_lower = clean.to_lowercase();
-                if !seen_variant_words.insert(clean_lower.clone()) {
-                    continue;
-                }
-                if !self.bert_ready {
-                    continue;
-                }
-                let active_route_key = self.manager.active_route_key.clone();
-                if self.is_recent_spell_replacement_output(
-                    &active_route_key,
-                    clean,
-                    &resp.paragraph_id,
-                    resp.doc_offset,
-                ) {
-                    log!(
-                        "Skipping known-word variant dispatch for Spell replacement echo: '{}' para='{}' offset={}",
-                        clean,
-                        trunc(&resp.paragraph_id, 10),
-                        resp.doc_offset,
-                    );
-                    continue;
-                }
-                let variants = self.spelling_variants_for_suppressed_token(clean, &resp.sentence);
-                if variants.is_empty() {
-                    continue;
-                }
-                let already_displayed = self.writing_errors.iter().any(|e| {
-                    e.word.eq_ignore_ascii_case(clean)
-                        && !e.ignored
-                        && same_sentence_occurrence(
-                            &e.paragraph_id, &e.sentence_context, e.doc_offset,
-                            &resp.paragraph_id, &resp.sentence, resp.doc_offset,
-                        )
-                });
-                let already_pending = self.pending_consonant_bert.iter().any(|pending| {
-                    pending.word.eq_ignore_ascii_case(&clean_lower)
-                        && pending.sentence_ctx == resp.sentence
-                        && pending.doc_offset == resp.doc_offset
-                });
-                let already_queued = known_variant_checks_to_send.iter().any(|(word, _, sentence, paragraph_id, doc_offset)| {
-                    word.eq_ignore_ascii_case(&clean_lower)
-                        && sentence == &resp.sentence
-                        && paragraph_id == &resp.paragraph_id
-                        && *doc_offset == resp.doc_offset
-                });
-                if already_displayed || already_pending || already_queued {
-                    continue;
-                }
-
-                log!(
-                    "known-word spelling variant check: '{}' variants={:?}",
-                    clean_lower,
-                    variants
-                );
-                known_variant_checks_to_send.push((
-                    clean_lower,
-                    variants,
-                    resp.sentence.clone(),
-                    resp.paragraph_id.clone(),
-                    resp.doc_offset,
-                ));
-                added_known_variant_check = true;
-            }
+            // Variant candidate generation is deferred until unknown-word
+            // ranking has been queued. Doing it here made BERT wait behind
+            // the whole grammar-response batch.
+            variant_scan_responses.push((
+                resp.sentence.clone(),
+                resp.paragraph_id.clone(),
+                resp.doc_offset,
+            ));
 
             let has_actionable_unknown_words = resp.unknown_words.iter().any(|unk| {
                 self.should_surface_unknown_spelling_word(&unk.word, &resp.sentence)
@@ -9167,18 +9714,13 @@ self.grammar_queue.clear();
                 // Shown after the loop. When a known word is still being
                 // compared with its spelling variants, they wait for that
                 // answer (see release_held_grammar).
-                if added_known_variant_check {
-                    if let Some(entry) = self.sentence_cache.entries.get_mut(&ck_resp) {
-                        entry.pending += 1;
-                    }
-                }
                 self.held_grammar.push(HeldGrammar {
                     sentence: resp.sentence.clone(),
                     paragraph_id: resp.paragraph_id.clone(),
                     doc_offset: resp.doc_offset,
                     route_key: resp.route_key.clone(),
                     errors: resp.errors.clone(),
-                    waited: added_known_variant_check,
+                    waited: false,
                 });
             }
 
@@ -9267,11 +9809,24 @@ self.grammar_queue.clear();
                     }
                     continue;
                 }
-                if already_displayed {
+                let displayed_ranked = self.writing_errors.iter().any(|e| {
+                    matches!(e.category, ErrorCategory::Spelling)
+                        && e.word.to_lowercase() == unk_word_lower
+                        && e.position == unk_position
+                        && !e.ignored
+                        && !e.suggestion.trim().is_empty()
+                        && same_sentence_occurrence(
+                            &e.paragraph_id, &e.sentence_context, e.doc_offset,
+                            &resp.paragraph_id, &resp.sentence, resp.doc_offset,
+                        )
+                });
+                if already_displayed && displayed_ranked {
                     // The word won't be re-queued for BERT (its verdict was
                     // computed when an earlier prefix of this sentence was
                     // checked) — but THIS sentence's cache entry still needs
                     // the full verdict. Copy it from the displayed error.
+                    // An early dictionary underline with an empty suggestion
+                    // still falls through so ranking can start.
                     let src = self.writing_errors.iter().find(|e| {
                         matches!(e.category, ErrorCategory::Spelling)
                             && e.word.to_lowercase() == unk_word_lower
@@ -9331,6 +9886,17 @@ self.grammar_queue.clear();
             .map(|ud| ud.list_words()).unwrap_or_default();
         let doc_word_counts_snapshot = self.doc_word_counts.clone();
         let mut painted_unknown_word = false;
+        // Paint every underline in this batch before ranking starts, so a
+        // slow CPU is not busy with BERT while the first marks are still
+        // waiting to be drawn.
+        for (deferred, _) in &unknown_words_to_rank {
+            if self.push_unranked_spelling_error(deferred) {
+                painted_unknown_word = true;
+            }
+        }
+        if painted_unknown_word {
+            self.sync_error_underlines();
+        }
         for (deferred, fuzzy_fallback) in unknown_words_to_rank {
             let mut request_id_opt: Option<bert_worker::RequestId> = None;
             if self.bert_ready {
@@ -9366,9 +9932,6 @@ self.grammar_queue.clear();
                     route_key: self.manager.active_route_key.clone(),
                     deferred_push: Some(deferred.clone()),
                 });
-                if self.push_unranked_spelling_error(&deferred) {
-                    painted_unknown_word = true;
-                }
                 log!("  immediate spelling underline: '{}' (waiting for BERT rank, id={})",
                      deferred.word, request_id);
             } else {
@@ -9420,6 +9983,23 @@ self.grammar_queue.clear();
                     continue;
                 }
                 log!("  Spelling (no BERT): '{}' → '{}'", deferred.word, best);
+                if let Some(existing) = self.writing_errors.iter_mut().find(|e| {
+                    !e.ignored && Self::spelling_error_matches_deferred(e, &deferred)
+                }) {
+                    existing.suggestion = best.clone();
+                    existing.top_candidates = top5.clone();
+                    self.cache_sentence_spelling(&deferred.sentence, CachedSentenceError {
+                        is_grammar: false,
+                        word: deferred.word.clone(),
+                        suggestion: best,
+                        explanation: deferred.explanation.clone(),
+                        rule_name: "stavefeil".to_string(),
+                        error_word: String::new(),
+                        position: deferred.position,
+                        top_candidates: top5,
+                    });
+                    continue;
+                }
                 self.writing_errors.push(WritingError {
                     category: ErrorCategory::Spelling,
                     word: deferred.word.clone(),
@@ -9447,6 +10027,95 @@ self.grammar_queue.clear();
                 });
                 for b in &self.manager.bridges {
                     b.underline_word(&deferred.word, &deferred.paragraph_id, "#FF0000");
+                }
+            }
+        }
+        for (sentence, paragraph_id, doc_offset) in variant_scan_responses {
+            let mut seen_variant_words = std::collections::HashSet::new();
+            let mut added_known_variant_check = false;
+            for token in sentence.split_whitespace() {
+                let clean = clean_word_token(token);
+                if clean.is_empty() {
+                    continue;
+                }
+                let clean_lower = clean.to_lowercase();
+                if !seen_variant_words.insert(clean_lower.clone()) {
+                    continue;
+                }
+                if !self.bert_ready {
+                    continue;
+                }
+                let active_route_key = self.manager.active_route_key.clone();
+                if self.is_recent_spell_replacement_output(
+                    &active_route_key,
+                    clean,
+                    &paragraph_id,
+                    doc_offset,
+                ) {
+                    log!(
+                        "Skipping known-word variant dispatch for Spell replacement echo: '{}' para='{}' offset={}",
+                        clean,
+                        trunc(&paragraph_id, 10),
+                        doc_offset,
+                    );
+                    continue;
+                }
+                let variants = self.spelling_variants_for_suppressed_token(clean, &sentence);
+                if variants.is_empty() {
+                    continue;
+                }
+                let already_displayed = self.writing_errors.iter().any(|e| {
+                    e.word.eq_ignore_ascii_case(clean)
+                        && !e.ignored
+                        && same_sentence_occurrence(
+                            &e.paragraph_id, &e.sentence_context, e.doc_offset,
+                            &paragraph_id, &sentence, doc_offset,
+                        )
+                });
+                let already_pending = self.pending_consonant_bert.iter().any(|pending| {
+                    pending.word.eq_ignore_ascii_case(&clean_lower)
+                        && pending.sentence_ctx == sentence
+                        && pending.doc_offset == doc_offset
+                });
+                let already_queued = known_variant_checks_to_send.iter().any(|(word, _, queued_sentence, queued_paragraph, queued_offset)| {
+                    word.eq_ignore_ascii_case(&clean_lower)
+                        && queued_sentence == &sentence
+                        && queued_paragraph == &paragraph_id
+                        && *queued_offset == doc_offset
+                });
+                if already_displayed || already_pending || already_queued {
+                    continue;
+                }
+
+                log!(
+                    "known-word spelling variant check: '{}' variants={:?}",
+                    clean_lower,
+                    variants
+                );
+                known_variant_checks_to_send.push((
+                    clean_lower,
+                    variants,
+                    sentence.clone(),
+                    paragraph_id.clone(),
+                    doc_offset,
+                ));
+                added_known_variant_check = true;
+            }
+            if added_known_variant_check {
+                if let Some(held) = self.held_grammar.iter_mut().find(|held| {
+                    same_sentence_occurrence(
+                        &held.paragraph_id, &held.sentence, held.doc_offset,
+                        &paragraph_id, &sentence, doc_offset,
+                    )
+                }) {
+                    if !held.waited {
+                        held.waited = true;
+                        let ck = sentence_cache_key_for_language(self.language.code(), &sentence);
+                        if let Some(entry) = self.sentence_cache.entries.get_mut(&ck) {
+                            entry.pending += 1;
+                            cache_dirty = true;
+                        }
+                    }
                 }
             }
         }
@@ -10169,6 +10838,14 @@ impl eframe::App for ContextApp {
                 self.last_external_layout_app = fg.clone();
             }
 
+            if unsupported_foreground_suspends_writing_context(
+                now_our_app,
+                now_writing_surface,
+                now_known_external,
+            ) {
+                self.suspend_writing_context_for_unsupported_app();
+            }
+
             // Cross-app switch: clear the visible document state immediately.
             // Errors and suggestions belong to the app/document that produced
             // them; keeping them while Slack/Notes/Word focus changes makes
@@ -10197,7 +10874,13 @@ impl eframe::App for ContextApp {
                 self.cached_mtag_supplement = None;
                 self.selected_completion = None;
                 self.last_caret_pos = None;
-                self.manager.clear_context();
+                // Non-writing hops (Slack, taskbar, Explorer) keep the last
+                // writing route so the same editor can be restored. Visible
+                // errors are suspended separately. A real writing-surface
+                // switch still drops the route.
+                if pid_switch_clears_writing_route(now_writing_surface) {
+                    self.manager.clear_context();
+                }
                 self.manager.last_user_was_browser = now_browser;
 
                 // Per-app error isolation: each writing app's errors are
@@ -10242,78 +10925,14 @@ impl eframe::App for ContextApp {
                     now_writing_surface
                         && self.prev_writing_fg_pid != 0
                         && fg.pid != self.prev_writing_fg_pid;
-                // Skip the clear entirely when there's nothing to clear. The
-                // log line was spamming chrome://extensions-style noise on
-                // every app-switch even though the operation was a no-op,
-                // making it hard to spot real bridge events in the log.
-                let has_state_to_clear = !self.writing_errors.is_empty()
-                    || !self.paragraph_texts.is_empty()
-                    || !self.last_doc_text.is_empty();
-                if switching_between_writing_surfaces && has_state_to_clear {
-                    let before = self.writing_errors.len();
+                if switching_between_writing_surfaces {
+                    let before = self.writing_errors.len() + self.parked_writing_errors.len();
                     self.manager.clear_all_error_underlines();
                     self.clear_route_analysis_state();
-                    self.writing_errors.retain(|e| is_word_scoped_paragraph_id(&e.paragraph_id));
-                    let dropped_hashes: Vec<u64> = self.paragraph_sentence_hashes.iter()
-                        .filter(|(id, _)| !is_word_scoped_paragraph_id(id))
-                        .flat_map(|(_, hs)| hs.iter().copied())
-                        .collect();
-                    for h in dropped_hashes {
-                        self.processed_sentence_hashes.remove(&h);
-                        self.grammar_inflight.remove(&h);
-                    }
-                    self.paragraph_sentence_hashes.retain(|id, _| is_word_scoped_paragraph_id(id));
-                    self.paragraph_texts.retain(|id, _| is_word_scoped_paragraph_id(id));
-                    self.paragraph_doc_starts.retain(|id, _| is_word_scoped_paragraph_id(id));
-                    self.pending_spelling_bert.retain(|p| {
-                        p.deferred_push.as_ref().map_or(false, |d| is_word_scoped_paragraph_id(&d.paragraph_id))
-                    });
-                    self.pending_spelling_grammar.retain(|p| is_word_scoped_paragraph_id(&p.paragraph_id));
-                    self.pending_grammar_bert.clear();
-                    self.pending_consonant_bert.clear();
-                    self.pending_consonant_checks.clear();
-                    self.spelling_queue.clear();
-                    self.grammar_queue.clear();
-                    self.grammar_queue_total = 0;
-                    self.grammar_scanning = false;
-                    self.last_doc_text.clear();
-                    self.last_doc_hash = 0;
-                    self.last_doc_approx_len = 0;
-                    self.last_sentence_count = 0;
-                    self.last_spell_checked_word.clear();
-                    self.last_known_cursor_offset = None;
-                    self.focused_error_idx = None;
+                    self.drop_parked_writing_context();
                     log!("Cross-app writing switch ({}→{}) — cleared {} route-owned errors",
                         self.prev_writing_fg_pid, fg.pid,
                         before);
-                } else if switching_between_writing_surfaces && has_state_to_clear {
-                    log!("Cross-app writing switch ({}→{}) — clearing {} errors + {} paragraphs",
-                        self.prev_writing_fg_pid, fg.pid,
-                        self.writing_errors.len(), self.paragraph_texts.len());
-                    self.manager.clear_all_error_underlines();
-                    self.writing_errors.clear();
-                    self.paragraph_texts.clear();
-                    self.paragraph_doc_starts.clear();
-                    self.last_para_count = 0;
-                    self.paragraph_sentence_hashes.clear();
-                    self.processed_sentence_hashes.clear();
-                    self.grammar_inflight.clear();
-                    self.grammar_queue.clear();
-                    self.grammar_queue_total = 0;
-                    self.grammar_scanning = false;
-                    self.spelling_queue.clear();
-                    self.pending_spelling_bert.clear();
-                    self.pending_spelling_grammar.clear();
-                    self.pending_grammar_bert.clear();
-                    self.pending_consonant_bert.clear();
-                    self.pending_consonant_checks.clear();
-                    self.last_doc_text.clear();
-                    self.last_doc_hash = 0;
-                    self.last_doc_approx_len = 0;
-                    self.last_sentence_count = 0;
-                    self.last_spell_checked_word.clear();
-                    self.last_known_cursor_offset = None;
-                    self.focused_error_idx = None;
                 }
 
                 if now_word {
@@ -10323,12 +10942,70 @@ impl eframe::App for ContextApp {
                 ctx.request_repaint();
             }
 
-            if now_browser && !self.suppress_errors {
-                // Don't clear Word state on browser foreground — user expects
-                // their Word errors back when they tab back. Display layer
-                // hides them while in the browser via suppress_errors.
-                log!("Browser foreground — Word state preserved");
-                ctx.request_repaint();
+            if now_writing_surface {
+                // Title/HWND changes catch Teams chat and Notepad tab switches.
+                // Notepad captions track the first line, so identity uses a
+                // stable "notepad" title plus the focused editor. Peek UIA
+                // only for Notepad; Teams can stall GetFocusedElement.
+                let notepad = fg.exe_name == "notepad.exe";
+                if notepad {
+                    for bridge in &self.manager.bridges {
+                        if bridge.name() == "Accessibility" {
+                            bridge.set_fg_hwnd(fg.handle);
+                            bridge.set_fg_exe(&fg.exe_name);
+                            bridge.set_fg_title(&fg.title);
+                        }
+                    }
+                }
+                let focused = if notepad {
+                    self.manager
+                        .bridges
+                        .iter()
+                        .find(|bridge| bridge.name() == "Accessibility")
+                        .and_then(|bridge| bridge.peek_editor_identity())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let identity_title =
+                    platform::writing_editor_identity_title(&fg.exe_name, &fg.title);
+                let notepad_tab_switch = notepad
+                    && fg.pid == self.prev_writing_fg_pid
+                    && notepad_same_pid_tab_switched(&self.prev_writing_title, &fg.title);
+                let mut editor_key =
+                    editor_identity_key(fg.pid, fg.handle, &identity_title, &focused);
+                // A missed Notepad peek must not look like a tab switch.
+                if notepad
+                    && focused.is_empty()
+                    && fg.pid == self.prev_writing_fg_pid
+                    && !self.prev_editor_key.is_empty()
+                    && !notepad_tab_switch
+                {
+                    editor_key = self.prev_editor_key.clone();
+                }
+                if fg.pid == self.prev_writing_fg_pid
+                    && ((writing_editor_changed(&self.prev_editor_key, &editor_key)
+                        && !writing_editor_identity_refined(&self.prev_editor_key, &editor_key))
+                        || notepad_tab_switch)
+                {
+                    log!(
+                        "Editor switch: '{}' → '{}' — clearing stale errors",
+                        trunc(&self.prev_editor_key, 60),
+                        trunc(&editor_key, 60)
+                    );
+                    self.manager.clear_all_error_underlines();
+                    self.clear_route_analysis_state();
+                    // Keep last_context until the next successful read. Clearing it
+                    // here left Spell's overlay focused with no cached document.
+                    self.manager.active_route_key.clear();
+                    if now_word {
+                        self.manager.request_word_rescan();
+                    }
+                    ctx.request_repaint();
+                }
+                self.prev_editor_key = editor_key.clone();
+                self.prev_writing_title = fg.title.clone();
+                self.resume_or_drop_parked_writing_context(fg.pid, &editor_key);
             }
 
             if now_word {
@@ -10341,6 +11018,8 @@ impl eframe::App for ContextApp {
                     ctx.request_repaint();
                 }
                 self.prev_word_title = title;
+            } else if !now_our_app {
+                self.prev_word_title.clear();
             }
 
             // Only track known external apps; clicking on Spell itself or an
@@ -10478,7 +11157,9 @@ impl eframe::App for ContextApp {
         // suppress_errors and app-switch detection are handled at the very top
         // of update() (above the skip_processing gate) — nothing to do here.
 
-        self.poll_grammar_responses();
+        if !self.writing_context_suspended {
+            self.poll_grammar_responses();
+        }
 
         // Background bulk-change probe: a select-all-delete in Word often
         // produces NO context change (the cursor lands where the context
@@ -10487,7 +11168,9 @@ impl eframe::App for ContextApp {
         // forever. Probe Paragraphs.Count once a second while Word COM is
         // the active bridge — a single COM property read, with the sweep
         // only running when the count actually jumped.
-        if self.manager.active_bridge_name() == "Word COM"
+        let word_foreground = self.platform.classify_app(&self.platform.foreground_app())
+            == platform::AppKind::Word;
+        if word_bulk_probe_allowed(word_foreground, self.manager.active_bridge_name())
             && self.last_para_probe.elapsed().as_millis() >= 1000
         {
             self.last_para_probe = Instant::now();
@@ -10495,50 +11178,23 @@ impl eframe::App for ContextApp {
         }
 
         
-        self.process_addin_changed_paragraphs();
-       
-        self.process_pending_com_midword_check();
+        if !self.writing_context_suspended {
+            self.process_addin_changed_paragraphs();
+            self.process_pending_com_midword_check();
+        }
 
 
         
-        self.poll_llm_responses();
+        if !self.writing_context_suspended {
+            self.poll_llm_responses();
+        }
        
 
         let active_error_bridge = self.manager.active_bridge_name().to_string();
         let macos_word_foreground = self.macos_word_error_scope_active();
 
         // Update errors JSON for /errors endpoint
-        {
-            let json = format!("[{}]", self.writing_errors.iter()
-                .filter(|e| {
-                    !e.ignored
-                        && error_paragraph_matches_surface(
-                            &e.paragraph_id,
-                            &active_error_bridge,
-                            macos_word_foreground,
-                        )
-                        && writing_error_has_visible_panel_text(e)
-                })
-                .map(|e| {
-                    let cat = match e.category {
-                        ErrorCategory::Spelling => "spelling",
-                        ErrorCategory::Grammar => "grammar",
-                        ErrorCategory::SentenceBoundary => "sentence_boundary",
-                    };
-                    format!(r#"{{"category":"{}","word":"{}","suggestion":"{}","rule":"{}","sentence":"{}","paragraph_id":"{}","doc_offset":{}}}"#,
-                        cat, escape_json_str(&e.word), escape_json_str(&e.suggestion),
-                        escape_json_str(&e.rule_name), escape_json_str(&e.sentence_context),
-                        escape_json_str(&e.paragraph_id), e.doc_offset)
-                })
-                .collect::<Vec<_>>()
-                .join(","));
-            for bridge in &self.manager.bridges {
-                bridge.update_errors_json(&json);
-            }
-            if let Ok(mut shared) = self.shared_errors_json.lock() {
-                *shared = json;
-            }
-        }
+        self.publish_writing_errors_json();
 
         // Push current completions/open_completions to the /completions endpoint
         // (used by scripts/test-focus-errors.sh).
@@ -10939,9 +11595,13 @@ impl eframe::App for ContextApp {
                         self.startup_done.push(model_label.clone());
                         // Force rescan: spelling seen while BERT was loading is
                         // marked cache-pending, so it must be rechecked once the
-                        // final ranker exists.
+                        // final ranker exists. Paragraph text is cached even when
+                        // ranking was deferred, so drop that cache or the next
+                        // identical UIA read skips the sentence entirely.
                         self.last_doc_hash = 0;
                         self.processed_sentence_hashes.clear();
+                        self.paragraph_texts.clear();
+                        self.paragraph_sentence_hashes.clear();
                         log!("Startup: {} completer ready (bert_worker spawned)", model_label);
                     }
                 }
@@ -11094,7 +11754,7 @@ impl eframe::App for ContextApp {
         }
 
         // Poll for new context
-        if self.last_poll.elapsed() >= self.poll_interval {
+        if !self.writing_context_suspended && self.last_poll.elapsed() >= self.poll_interval {
             self.last_poll = Instant::now();
 
             // Track prev_fg_was_browser for legacy code paths.
@@ -11681,7 +12341,7 @@ impl eframe::App for ContextApp {
         } // end if !selection_mode (completion dispatch)
 
         // Poll ALL BERT worker responses (completions + sentence scoring + MLM)
-        if !self.selection_mode {
+        if !self.selection_mode && !self.writing_context_suspended {
             self.poll_bert_responses(&ctx);
             self.validate_consonant_checks();
             if !self.spelling_queue.is_empty() {
@@ -11891,7 +12551,8 @@ impl eframe::App for ContextApp {
                 || current_fg_kind_for_layout == platform::AppKind::OurApp
                 || slack_layout;
         let has_active_errors =
-            !suppress_panels_for_viewer && self.writing_errors.iter()
+            !self.writing_context_suspended
+                && !suppress_panels_for_viewer && self.writing_errors.iter()
                 .any(|e| {
                     !e.ignored
                         && error_paragraph_matches_surface(

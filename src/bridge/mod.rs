@@ -96,6 +96,25 @@ pub trait TextBridge {
     /// Set the foreground window handle (called by BridgeManager before read_context).
     fn set_fg_hwnd(&self, _hwnd: isize) {}
 
+    /// Set the foreground window title so same-process editor switches can be
+    /// distinguished even when pid and HWND stay the same.
+    fn set_fg_title(&self, _title: &str) {}
+
+    /// Set the foreground executable name (lowercase, e.g. `ms-teams.exe`).
+    fn set_fg_exe(&self, _exe: &str) {}
+
+    /// Identity of the currently focused editor, if this bridge can see one.
+    fn peek_editor_identity(&self) -> Option<String> { None }
+
+    /// Ask this bridge to retry a fresh read after a focus change.
+    fn request_rescan(&self) {}
+
+    /// Browser foreground began. Payload written before this session is stale.
+    fn begin_foreground_session(&self) {}
+
+    /// Browser is no longer the foreground writing surface.
+    fn end_foreground_session(&self) {}
+
     /// Mark a character range with wavy underline. Color: red for spelling, blue for grammar.
     fn mark_error_underline(&self, _char_start: usize, _char_end: usize, _color: ErrorUnderlineColor) -> bool { false }
 
